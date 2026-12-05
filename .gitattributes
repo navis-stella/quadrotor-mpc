@@ -1,0 +1,3 @@
+# Simulink models and MATLAB data are zip/binary: no line-ending conversion, no text diff
+*.slx binary
+*.mat binary

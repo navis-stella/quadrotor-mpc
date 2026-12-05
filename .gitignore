@@ -6,3 +6,9 @@ __pycache__/
 *.egg-info/
 .claude/settings.local.json
 CLAUDE.md
+
+# MATLAB / Simulink caches and autosaves
+*.slxc
+slprj/
+*.asv
+*.autosave
