@@ -142,14 +142,92 @@ therefore do not change the closed loop, but they say nothing about real-time
 capability. The Python-only figures in [stage4b_mhe.md](stage4b_mhe.md) remain the
 reference.
 
-## 5. Running
+## 5. Stage 6 — trajectory tracking with the MHE
+
+`cosim/simulate_stage6.py` runs `stage6_trajectory.simulate_trajectory.simulate`
+unchanged:
+
+* the helix of [Stage 6](stage6_trajectory.md): take-off hop, spiral-out, then 3 turns
+  of radius 2 m at 2 m/s while climbing 5 m (22.9 s);
+* the certified MHE on Simscape's $`y = [p;\, q;\, \omega]`$;
+* the flatness reference under $`\hat d`$, with the rotor-speed feedforward built from the
+  Python motor model, and the tracking NMPC;
+* no disturbance in either plant.
+
+Stages 1 and 4 fly mostly near hover. On the helix the rotor speeds change all the time,
+so the differences between the plants (shape of the speed loop, rotor torques) act
+during the whole flight. The script runs the loop on the Python plant first (sensor
+seed 42), then on Simscape (its own noise realization).
+
+| | Python plant | Simscape plant |
+|---|---:|---:|
+| failed OCP calls | 0 / 457 | 0 / 457 |
+| ‖p − p_r‖ RMS / max, whole flight [mm] | 9.9 / 20.1 | 10.4 / 28.4 |
+| ‖p − p_r‖ RMS / max, t ≥ 8 s [mm] | 10.2 / 20.1 | 9.1 / 16.6 |
+| attitude error RMS, t ≥ 8 s | 0.61° | 0.53° |
+| max \|ω\| [rad/s] | 0.60 | 0.60 |
+| mean \|f̂ − f\|, t ≥ 8 s [N] | 0.0003 | 0.0003 |
+| max ‖d̂_f‖, t ≥ 8 s [N] (true 0) | 0.023 | 0.016 |
+
+![Stage 6: Python plant vs Simscape plant](../results/cosim/stage6/python_vs_simscape.png)
+
+**The tracking carries over.** During the cruise the Simscape run tracks as well as the
+Python run (9.1 vs 10.2 mm RMS). That level is set by the measurement noise through
+the MHE, not by the plant. The MHE estimates the unmeasured rotor thrusts on Simscape
+to the same 0.3 mN. Its $`\hat d_f`$ stays below 0.02 N in both runs, so the MHE sees
+no disturbance in the mismatch between the plants.
+
+**The take-off differs by up to 35 mm** (t = 0.75 s, the hop). The Simscape run peaks
+at 28 mm tracking error against 20 mm on the Python plant. With a different noise
+realization in each run, this single pair cannot tell plant from noise; in Stage 4 a
+seed change alone moved the MHE transient by 25 mm.
+
+The co-simulation is again 2–2.5× slower (MHE 34.6 / 93.6 ms mean / p99, MPC 20.3 ms
+mean, against 15.3 ms and 9.8 ms on the Python plant). MHE + MPC exceed 50 ms in 213
+of 457 steps. The lock step hides this (see §4).
+
+## 6. Stage 7b — obstacle avoidance with the DCBF
+
+`cosim/simulate_stage7.py [γ]` runs `stage7_obstacle.closed_loop.simulate` with the
+DCBF at $`\gamma = 0.2`$ ([Stage 7b](stage7b_obst_dcbf.md)): the Stage 6 helix through
+three pillars that stand on the reference, full state feedback from `x_true`, no
+estimator. The pillars exist only in the controller.
+
+The DCBF rows hold on the OCP's prediction (the Python motor model, RK4 with two
+substeps). On Simscape that prediction is wrong by the model mismatch, so the question
+is whether the real gap still keeps the margin $`\delta = 0.05`$ m.
+
+| | Python plant | Simscape plant |
+|---|---:|---:|
+| failed OCP calls | 0 / 457 | 0 / 457 |
+| min gap at samples / between samples [mm] | 94.2 / 93.2 | 94.1 / 93.1 |
+| max pillar slack [m²] | $`8 \cdot 10^{-13}`$ | $`8 \cdot 10^{-13}`$ |
+| ‖p − p_r‖ RMS / max [mm] | 217 / 448 | 217 / 448 |
+| max \|ω\| [rad/s], samples at the rate bound | 1.80, 6.3 % | 1.80, 6.6 % |
+| max ‖p_sim − p_py‖ [mm] | — | 0.54 |
+
+![Stage 7b: Python plant vs Simscape plant](../results/cosim/stage7b/python_vs_simscape.png)
+
+**The margin holds, and the trajectories match to 0.54 mm.** The plants do differ in
+this run: the rotor thrusts by up to 0.075 N, the body rates by 0.022 rad/s. Full state
+feedback removes that every 50 ms, before it adds up in the position. The mismatch is
+far smaller than the 44 mm the DCBF at $`\gamma = 0.2`$ keeps beyond $`\delta`$, so this
+test cannot show how much model error the margin tolerates. Stage 7a, which keeps
+exactly $`\delta`$ (50.0 mm), or an estimator in the loop would be the harder tests.
+
+MPC time: 38.5 ms mean on Simscape (p99 85 ms) against 15.6 ms in the Python run of the
+same script.
+
+## 7. Running
 
 ```bash
 QUAD_PLOTS=none ./run.sh cosim/simulate_stage1.py          # → results/cosim/stage1/
 QUAD_PLOTS=none ./run.sh cosim/simulate_stage4.py          # EKF and MHE → results/cosim/stage4/
 QUAD_PLOTS=none ./run.sh cosim/simulate_stage4.py mhe      # one estimator
+QUAD_PLOTS=none ./run.sh cosim/simulate_stage6.py          # → results/cosim/stage6/
+QUAD_PLOTS=none ./run.sh cosim/simulate_stage7.py          # γ = 0.2 → results/cosim/stage7b/
 ```
 
 MATLAB is found as `matlab.exe` on the PATH inherited by WSL, or through `$QUAD_MATLAB`.
 The Stage 4 comparison reads the saved Python runs (`results/stage4a_ekf/`,
-`results/stage4b_mhe/`), so run `stage4_estimation/simulate_ekf.py` / `simulate_mhe.py` first.
+`results/stage4b_mhe/`), so run `stage4_estimation/simulate_ekf.py` / `simulate_mhe.py` first. The Stage 6 and 7b scripts run their own Python-plant reference first.

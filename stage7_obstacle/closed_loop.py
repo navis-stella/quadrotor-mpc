@@ -12,6 +12,7 @@ constraint:
     simulate_obst_dcbf.py   Stage 7b  DCBF  hⱼ(x_{i+1}) ≥ (1 − γ)·hⱼ(x_i), γ sweep
 
     plant        rotor-speed plant [x; Ω], nominal (d = 0), 5 substeps per Ts
+                 (cosim/simulate_stage7.py: the Simscape plant instead)
     feedback     full state, x̂ = [x; k_f Ω²], d̂ = 0
     reference    Stage 6 helix + flatness, motor_horizon: [x_r; f_r], f_cmd,r
     controller   Stage 6 tracking NMPC (thrust-lag model) + soft pillar constraints
@@ -59,10 +60,10 @@ os.environ.setdefault('OMP_NUM_THREADS', '1')    # before the solver libraries l
 import time
 import numpy as np
 
-from core.quadrotor_model                      import (create_rotor_plant, rotor_to_thrust_state,
-                                                       thrust_to_rotor_state, thrust_from_rotor,
-                                                       quat_normalize,
+from core.quadrotor_model                      import (rotor_to_thrust_state, thrust_to_rotor_state,
+                                                       thrust_from_rotor,
                                                        OMEGA_MAX, F_MIN, F_MAX, NX, NXM, NU, ND)
+from core.plant                                import RotorPlant
 from stage6_trajectory.reference_generate      import HelixReference
 from stage6_trajectory.reference_flatness      import MotorReference
 import stage6_trajectory.ocp_config_trajectory as traj
@@ -106,9 +107,11 @@ NP_OBS  = len(PILLARS)
 # ─────────────────────────────────────────────────────────────────
 # Closed Loop
 # ─────────────────────────────────────────────────────────────────
-def simulate(gamma: float = None, verbose: bool = True) -> dict:
+def simulate(gamma: float = None, verbose: bool = True, plant=None) -> dict:
     """
     gamma=None: distance constraint (7a);  gamma=γ: DCBF (7b).
+    plant: core.plant interface (reset / step / close, n_sub); default the
+    nominal RotorPlant(TS, N_SUB). Full state feedback from the plant's state.
 
     Returns dict with X (n+1, 17) = [x; f = k_f Ω²], X_r (n, 17), U (n, 4)
     thrust commands, U_r (n, 4), F_act (n·N_SUB+1, 4) rotor thrust every
@@ -122,17 +125,27 @@ def simulate(gamma: float = None, verbose: bool = True) -> dict:
     mref = MotorReference(REF)                      # carries the yaw-differential state c
     X_r0, U_r0 = mref(0.0, N, TS)
     x0      = X_r0[0]                                # at rest at the origin, rotors at hover
-    x_plant = thrust_to_rotor_state(x0)
     kind = 'distance constraint' if gamma is None else f'DCBF, γ = {gamma:g}'
     print(f'Compiling acados NMPC solver (trajectory tracking + pillars, {kind})...')
     solver = obs.create_solver(PILLARS, N, T_HORIZON, omega_max=OMEGA_MPC_MOTOR, gamma=gamma)
-    plant  = create_rotor_plant(TS / N_SUB)
-
+    if plant is None:
+        plant = RotorPlant(TS, N_SUB)
     traj.init_guess(solver, X_r0, U_r0, N)
+    try:
+        x_plant = plant.reset(thrust_to_rotor_state(x0))
+        if not isinstance(plant, RotorPlant):
+            x0 = rotor_to_thrust_state(x_plant)          # the plant's own x(0)
+        return _loop(gamma, verbose, solver, plant, mref, x0)
+    finally:
+        plant.close()
 
+
+def _loop(gamma, verbose, solver, plant, mref, x0) -> dict:
+    """The closed loop of simulate() (plant already reset)."""
+    n_sub  = plant.n_sub
     X      = np.zeros((N_SIM + 1, NXM)); X[0] = x0
     X_r    = np.zeros((N_SIM, NXM))
-    F_act  = np.zeros((N_SIM * N_SUB + 1, NU)); F_act[0] = x0[NX:]
+    F_act  = np.zeros((N_SIM * n_sub + 1, NU)); F_act[0] = x0[NX:]
     U_r    = np.zeros((N_SIM, NU))
     U      = np.zeros((N_SIM, NU))
     status = np.zeros(N_SIM, dtype=int)
@@ -162,15 +175,11 @@ def simulate(gamma: float = None, verbose: bool = True) -> dict:
         slack[k]  = obs.obstacle_slack(solver, N, NP_OBS, dcbf=gamma is not None)
         P_pred[k] = obs.predicted_positions(solver, N)
 
-        # 2. Nominal rotor plant (N_SUB substeps, command held)
-        for j in range(N_SUB):
-            plant.set('x', x_plant)
-            plant.set('u', U[k])
-            plant.set('p', d0)
-            plant.solve()
-            x_plant = quat_normalize(plant.get('x'))
-            F_act[k * N_SUB + j + 1] = thrust_from_rotor(x_plant[NX:])
-        X[k + 1] = rotor_to_thrust_state(x_plant)
+        # 2. Nominal plant (n_sub substeps, command held)
+        X_sub = plant.step(U[k])
+        for j in range(n_sub):
+            F_act[k * n_sub + j + 1] = thrust_from_rotor(X_sub[j, NX:])
+        X[k + 1] = rotor_to_thrust_state(X_sub[-1])
 
         if verbose and k % int(round(2.0 / TS)) == 0:
             gap = obs.clearance(X[k, :3], PILLARS).min()

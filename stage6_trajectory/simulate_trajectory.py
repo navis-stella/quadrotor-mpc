@@ -6,6 +6,7 @@ out, constant-rate climb (R = 2 m, 5 m climb over 3 turns, 2 m/s) — with
 the Stage 4b measurement and estimator:
 
     plant        rotor-speed plant [x; Ω], no disturbance  (D_TRUE = 0, see there)
+                 (cosim/simulate_stage6.py: the Simscape plant instead)
     measurement  y = [p; q; ω] with mocap noise  (sensor_simulator; f not measured)
     estimator    certified Lyapunov MHE  ẑ = [x̂; f̂; d̂]   (state_est_mhe,
                  motor model of Stage 4b; needs data/mhe_params.npz)
@@ -50,10 +51,11 @@ import argparse
 import time
 import numpy as np
 
-from core.quadrotor_model                      import (create_rotor_plant, rotor_to_thrust_state,
-                                                       thrust_to_rotor_state, thrust_from_rotor,
-                                                       quat_normalize, project_thrust_lag_measurement,
+from core.quadrotor_model                      import (rotor_to_thrust_state, thrust_to_rotor_state,
+                                                       thrust_from_rotor, quat_normalize,
+                                                       project_thrust_lag_measurement,
                                                        OMEGA_MAX, F_MIN, F_MAX, NX, NXM, NU, ND, NY)
+from core.plant                                import RotorPlant
 from stage6_trajectory.reference_generate      import HelixReference
 from stage6_trajectory.reference_flatness      import MotorReference
 import stage6_trajectory.ocp_config_trajectory as traj
@@ -93,8 +95,13 @@ PHASES   = [(P.T_hop, 'spiral'), (T_CRUISE, 'cruise')]
 # ─────────────────────────────────────────────────────────────────
 # Closed Loop
 # ─────────────────────────────────────────────────────────────────
-def simulate(nominal: bool = False, sensor_seed: int = 42) -> dict:
+def simulate(nominal: bool = False, sensor_seed: int = 42, plant=None) -> dict:
     """
+    plant: core.plant interface (reset / step / close, n_sub); default
+    RotorPlant(TS, N_SUB, D_TRUE) (nominal: d = 0). A plant with its own
+    sensors (attribute y, e.g. cosim.simscape_link.SimscapePlant) supplies
+    y_k instead of SensorSimulator; its disturbance is set in the plant itself.
+
     Returns dict with X (n+1, 17) = [x; f = k_f Ω²], X_hat (n, 17), D_hat (n, 6),
     D_true (n, 6), X_r (n, 17), U_r (n, 4), U (n, 4), F_act (n·N_SUB+1, 4)
     rotor thrust every Ts/N_SUB, status (n,), T_est (n,), T_mpc (n,) [s],
@@ -108,19 +115,36 @@ def simulate(nominal: bool = False, sensor_seed: int = 42) -> dict:
     mref = MotorReference(REF)                      # carries the yaw-differential state c
     X_r0, U_r0 = mref(0.0, N, TS)
     x0 = X_r0[0]                                    # at rest at the origin, rotors at hover
-    x_plant = thrust_to_rotor_state(x0)             # plant state [x; Ω]
     print('Compiling acados NMPC solver (trajectory tracking, motor model)...')
     solver = traj.create_solver(N, T_HORIZON, omega_max=OMEGA_MPC_MOTOR)
-    plant  = create_rotor_plant(TS / N_SUB)
+    if plant is None:
+        plant = RotorPlant(TS, N_SUB, d=np.zeros(ND) if nominal else D_TRUE)
+    own_y  = hasattr(plant, 'y')                    # plant with its own sensors (Simscape)
+    d_true = np.zeros(ND) if nominal else D_TRUE    # logged; the plant applies its own d
 
-    if not nominal:
+    sensor = est = y = None
+    if not nominal and not own_y:
         sensor = SensorSimulator(noise_std=MOCAP_NOISE_STD, seed=sensor_seed)
-        y      = sensor.measure(x0)
-        print('Building MHE (certificate data/mhe_params.npz)...')
-        est    = MovingHorizonEstimator(Ts=TS, z0=project_thrust_lag_measurement(y))
 
     traj.init_guess(solver, X_r0, U_r0, N)
+    try:
+        x_plant = plant.reset(thrust_to_rotor_state(x0))   # plant state [x; Ω]
+        if own_y:
+            x0 = rotor_to_thrust_state(x_plant)            # the plant's own x(0)
+        if not nominal:
+            y = plant.y.copy() if own_y else sensor.measure(x0)
+            print('Building MHE (certificate data/mhe_params.npz)...')
+            est = MovingHorizonEstimator(Ts=TS, z0=project_thrust_lag_measurement(y))
+        print(f'  plant: {type(plant).__name__}'
+              + ('' if nominal else f', y from {"the plant" if own_y else "SensorSimulator"}'))
+        return _loop(nominal, solver, plant, own_y, mref, sensor, est, y, x0, d_true)
+    finally:
+        plant.close()
 
+
+def _loop(nominal, solver, plant, own_y, mref, sensor, est, y, x0, d_true) -> dict:
+    """The closed loop of simulate() (plant already reset, estimator built)."""
+    n_sub  = plant.n_sub
     X      = np.zeros((N_SIM + 1, NXM)); X[0] = x0
     X_hat  = np.zeros((N_SIM, NXM))
     D_hat  = np.zeros((N_SIM, ND))
@@ -128,7 +152,7 @@ def simulate(nominal: bool = False, sensor_seed: int = 42) -> dict:
     X_r    = np.zeros((N_SIM, NXM))
     U_r    = np.zeros((N_SIM, NU))
     U      = np.zeros((N_SIM, NU))
-    F_act  = np.zeros((N_SIM * N_SUB + 1, NU)); F_act[0] = x0[NX:]
+    F_act  = np.zeros((N_SIM * n_sub + 1, NU)); F_act[0] = x0[NX:]
     status = np.zeros(N_SIM, dtype=int)
     T_est  = np.full(N_SIM, np.nan)
     T_mpc  = np.zeros(N_SIM)
@@ -142,7 +166,7 @@ def simulate(nominal: bool = False, sensor_seed: int = 42) -> dict:
             x_hat, d_hat = X[k].copy(), np.zeros(ND)
         else:
             if k > 0:
-                y = sensor.measure(X[k])
+                y = plant.y.copy() if own_y else sensor.measure(X[k])
             Y[k] = y                                         # y₀ was taken above (prior)
             t0 = time.perf_counter()
             z_hat = est.step(y, U[k - 1] if k > 0 else None)
@@ -167,17 +191,12 @@ def simulate(nominal: bool = False, sensor_seed: int = 42) -> dict:
         U[k] = np.clip(u, F_MIN, F_MAX)
         X_r[k], U_r[k] = Xr_h[0], Ur_h[0]
 
-        # 3. Plant with the TRUE disturbance (N_SUB substeps, command held)
-        d_true    = np.zeros(ND) if nominal else D_TRUE
+        # 3. Plant with the TRUE disturbance (n_sub substeps, command held)
         D_true[k] = d_true
-        for j in range(N_SUB):
-            plant.set('x', x_plant)
-            plant.set('u', U[k])
-            plant.set('p', d_true)
-            plant.solve()
-            x_plant = quat_normalize(plant.get('x'))
-            F_act[k * N_SUB + j + 1] = thrust_from_rotor(x_plant[NX:])
-        X[k + 1] = rotor_to_thrust_state(x_plant)
+        X_sub = plant.step(U[k])
+        for j in range(n_sub):
+            F_act[k * n_sub + j + 1] = thrust_from_rotor(X_sub[j, NX:])
+        X[k + 1] = rotor_to_thrust_state(X_sub[-1])
 
         if k % int(round(2.0 / TS)) == 0:
             print(f'  t={t:5.2f}s  |  ‖p − p_r‖ = '

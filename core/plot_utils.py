@@ -668,6 +668,44 @@ def plot_estimator_comparison(results:   dict,
     print(f'Plot saved: {save_path}')
 
 
+def plot_plant_comparison(panels:    list,
+                          title:     str,
+                          save_path: str,
+                          t_marks:   list = None):
+    """
+    The same closed loop on two plants (co-simulation: Python vs Simscape),
+    one quantity per panel.
+
+    panels:  [(ylabel, log, [(label, t, y), ...], hline), ...]
+             log: log y-axis;  hline: (value, label) drawn dashed, or None
+    t_marks: optional [(t, label), ...] events marked in every panel
+    """
+    n = len(panels)
+    fig, axes = plt.subplots(n, 1, figsize=(15, 2.8 * n), sharex=True, squeeze=False)
+    fig.suptitle(title, fontsize=14)
+    for ax, (ylabel, log, curves, hline) in zip(axes[:, 0], panels):
+        for label, t, y in curves:
+            ax.plot(t, y, lw=1.1, label=label)
+        if hline is not None:
+            ax.axhline(hline[0], color='k', ls='--', lw=1, label=hline[1])
+        for t_m, lab in (t_marks or []):
+            ax.axvline(t_m, color='k', ls=':', lw=0.8)
+            ax.text(t_m, 1.0, f' {lab}', transform=ax.get_xaxis_transform(),
+                    fontsize=7, va='top')
+        if log:
+            ax.set_yscale('log')
+        ax.set_ylabel(ylabel)
+        ax.grid(True, which='both', alpha=0.3)
+        ax.legend(fontsize=8, loc='upper right')
+    axes[-1, 0].set_xlabel('t [s]')
+
+    plt.tight_layout()
+    _ensure_dir(save_path)
+    plt.savefig(save_path, dpi=150)
+    _show()
+    print(f'Plot saved: {save_path}')
+
+
 # ─────────────────────────────────────────────────────────────────
 # Artificial Reference  (Stage 5 — tracking MPC)
 # ─────────────────────────────────────────────────────────────────

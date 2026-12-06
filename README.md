@@ -67,7 +67,7 @@ Equations of motion, motor dynamics, disturbance model and quaternion convention
 
 ## Simscape plant and co-simulation
 
-The controllers also fly a physical Simscape Multibody plant (`simscape_plant/`: ESC, DC motors, rotating propellers, airframe, sensors), stepped in lock step with the Python controller over TCP. Stage 1 (full state feedback) and Stage 4 (EKF / MHE from the noisy measurement) carry over: the steady-state errors match the Python runs to within the noise. The plant exposed the rotor reaction and gyroscopic torque that the Python models were missing. Details: [simscape_cosim.md](docs/simscape_cosim.md).
+The controllers also fly a physical Simscape Multibody plant (`simscape_plant/`: ESC, DC motors, rotating propellers, airframe, sensors), stepped in lock step with the Python controller over TCP. Stage 1 (full state feedback), Stage 4 (EKF / MHE from the noisy measurement), Stage 6 (helix tracking with the MHE) and Stage 7b (DCBF obstacle avoidance) carry over: the steady-state and tracking errors match the Python runs to within the noise, and the 7b pillar gap stays at 94 mm (margin 50 mm). The plant exposed the rotor reaction and gyroscopic torque that the Python models were missing. Details: [simscape_cosim.md](docs/simscape_cosim.md).
 
 ## File structure
 
@@ -145,7 +145,9 @@ quadrotor-mpc/
 ├── cosim/                        # Python–Simscape co-simulation
 │   ├── simscape_link.py          #   SimscapePlant: lock-step TCP link, same interface as RotorPlant
 │   ├── simulate_stage1.py        #   Stage 1 NMPC on the Simscape plant
-│   └── simulate_stage4.py        #   Stage 4 EKF / MHE + offset-free NMPC on the Simscape plant
+│   ├── simulate_stage4.py        #   Stage 4 EKF / MHE + offset-free NMPC on the Simscape plant
+│   ├── simulate_stage6.py        #   Stage 6 helix tracking + MHE on the Simscape plant
+│   └── simulate_stage7.py        #   Stage 7b DCBF obstacle avoidance on the Simscape plant
 ├── simscape_plant/               # Simscape plant (MATLAB R2025a): quadrotor.slx, quad_params.m,
 │                                 #   CosimIO.m + cosim_run.m (co-simulation), compare_plant.m
 ├── run.sh                        # WSL bridge launcher (Windows Git Bash → WSL2)
@@ -221,6 +223,8 @@ The project files live on the Windows drive; acados runs in WSL2. `run.sh` handl
 ./run.sh stage9_smpc/compute_smpc_params.py             # Stage 9 offline      → data/smpc_params.npz
 ./run.sh stage9_smpc/simulate_smpc.py                   # Stage 9 (300 runs)   → results/stage9_smpc/
 ./run.sh cosim/simulate_stage4.py [ekf|mhe]             # Stage 4 on Simscape  → results/cosim/stage4/ (starts MATLAB)
+./run.sh cosim/simulate_stage6.py                       # Stage 6 on Simscape  → results/cosim/stage6/
+./run.sh cosim/simulate_stage7.py [γ]                   # Stage 7b on Simscape → results/cosim/stage7b/
 
 ./run.sh stage4_estimation/observability_check.py       # observability at hover
 ./run.sh stage4_estimation/detectability_check.py       # re-derive the MHE certificate (needs cvxpy + MOSEK)
