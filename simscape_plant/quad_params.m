@@ -97,3 +97,9 @@ IMU_POS    = [0 0 0];   % [m] IMU frame in the hub frame
 % 1: cosim_io (CosimIO.m, TCP link to the Python controller); cosim_run.m sets
 %    COSIM = 1 in the model workspace after loading, with COSIM_TS / COSIM_PORT
 COSIM = 0;
+
+% ---- external disturbance (block 'disturbance' on airframe's 'body' frame) --
+% Same convention as the Python d = [d_f; d_tau] (core/quadrotor_model.py):
+% force in the World frame, torque in the body frame, both constant.
+D_F   = [0; 0; 0];   % [N]
+D_TAU = [0; 0; 0];   % [N m]

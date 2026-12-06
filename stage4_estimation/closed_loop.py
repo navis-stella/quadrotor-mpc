@@ -11,8 +11,9 @@ both estimators run in; the entry scripts only pick the estimator:
     simulate_compare.py  loads both saved runs → comparison figure + table
 
 Shared by both runs — the estimator is the only difference:
-    model               motor dynamics: plant create_rotor_plant ([x; Ω]),
+    model               motor dynamics: plant core.plant.RotorPlant ([x; Ω]),
                         MPC/estimators on [x; f] with ḟ = (f_cmd − f)/τ_m
+                        (cosim/simulate_stage4.py: the Simscape plant instead)
     augmented state     z = [x; f; d] (23), f and d unmeasured
     measurement         sensor_simulator     (y = [p; q; ω], MOCAP_NOISE_STD, seed)
     controller          Stage 3 offset-free NMPC + ss_target  (d̂ in the prediction,
@@ -70,7 +71,7 @@ import time
 import numpy as np
 
 from core.quadrotor_model                    import (
-    create_rotor_plant, rotor_plant_hover_state,
+    rotor_plant_hover_state,
     rotor_to_thrust_state, thrust_from_rotor, quat_normalize,
     project_thrust_lag_measurement,
     OMEGA_MAX, F_MIN, F_MAX, NX, NXM, NU, ND,
@@ -78,6 +79,7 @@ from core.quadrotor_model                    import (
 from stage3_offsetfree.ocp_config_offsetfree import (create_solver, set_reference,
                                                      set_disturbance_param)
 from stage1_basic.simulate_basic             import N_SUB
+from core.plant                              import RotorPlant
 from core.ss_target                          import compute_ss_target, print_ss_target
 from core.sensor_simulator                   import SensorSimulator, MOCAP_NOISE_STD
 from stage4_estimation.state_est_ekf         import ExtendedKalmanFilter, default_ekf_R
@@ -140,7 +142,8 @@ def simulate(estimator:    str,
              Ts:           float = 0.05,
              T_sim:        float = 10.0,
              sensor_noise: dict  = MOCAP_NOISE_STD,
-             sensor_seed:  int   = 42) -> dict:
+             sensor_seed:  int   = 42,
+             plant                = None) -> dict:
     """
     Closed-loop offset-free NMPC with the chosen estimator.
 
@@ -149,7 +152,13 @@ def simulate(estimator:    str,
         N_mpc, T_horizon: MPC horizon; Ts_mpc = T_horizon / N_mpc
         Ts:               base rate of plant, sensor and estimator;
                           Ts_mpc must be an integer multiple of it
-        sensor_noise:     σ dict for SensorSimulator (None = noise-free)
+        sensor_noise:     σ dict for SensorSimulator (None = noise-free);
+                          also sets the EKF's R
+        plant:            core.plant interface (reset / step / close, n_sub);
+                          default RotorPlant(Ts, N_SUB, d = get_disturbance(0)).
+                          A plant with its own sensors (attribute y, e.g.
+                          cosim.simscape_link.SimscapePlant) supplies y_k; the
+                          disturbance must then be set in the plant itself.
 
     Returns:
         result dict with X, X_hat, D_hat, U, D_true, X_s, F_act, T_est, T_mpc,
@@ -161,13 +170,16 @@ def simulate(estimator:    str,
     assert r_mpc >= 1 and np.isclose(r_mpc * Ts, Ts_mpc), \
         f'Ts_mpc = {Ts_mpc} s must be an integer multiple of Ts = {Ts} s'
     n_sim = int(round(T_sim / Ts))
-    n_sub, nx = N_SUB, NXM
+    nx = NXM
 
     # ── Controller, plant, sensor ──────────────────────────────
     print('Compiling acados NMPC solver (offset-free, motor model) and the plant...')
     mpc    = create_solver(x_ref, N=N_mpc, T_horizon=T_horizon, omega_max=OMEGA_MPC_MOTOR)
-    plant  = create_rotor_plant(Ts / n_sub)
+    if plant is None:
+        plant = RotorPlant(Ts, N_SUB, d=get_disturbance(0.0))   # d is constant
+    n_sub  = plant.n_sub
     sensor = SensorSimulator(noise_std=sensor_noise, seed=sensor_seed)
+    own_y  = hasattr(plant, 'y')       # plant with its own sensors (Simscape)
 
     # ── Storage (all on the base grid Ts) ──────────────────────
     X      = np.zeros((n_sim + 1, nx))       # true state [x; f] (ground truth)
@@ -178,24 +190,55 @@ def simulate(estimator:    str,
     T_est  = np.full (n_sim, np.nan)         # wall-clock [s]
     T_mpc  = np.full (n_sim, np.nan)         # wall-clock [s], NaN = held input
     F_act  = np.zeros((n_sim * n_sub + 1, NU))   # rotor thrust every Ts/n_sub
-    x_plant  = rotor_plant_hover_state()         # [x; Ω], rotors at hover speed
-    X[0]     = rotor_to_thrust_state(x_plant)
-    F_act[0] = X[0, NX:]
+    def measure(k):
+        return plant.y.copy() if own_y else sensor.measure(X[k])
 
-    # ── Estimator: same prior z̄₀ from the first measurement ────
-    y = sensor.measure(X[0])
-    print(f'Building {estimator.upper()}...')
-    est = make_estimator(estimator, Ts, project_thrust_lag_measurement(y), sensor_noise)
-    print(f'Ready — {est.name} at Ts = {Ts} s, MPC at Ts_mpc = {Ts_mpc} s '
-          f'(every {r_mpc} samples), |ω| ≤ {OMEGA_MPC_MOTOR:.2f} rad/s in the MPC.\n')
+    try:
+        x_plant  = plant.reset(rotor_plant_hover_state())   # [x; Ω], rotors at hover speed
+        X[0]     = rotor_to_thrust_state(x_plant)
+        F_act[0] = X[0, NX:]
 
-    # ── Main loop ──────────────────────────────────────────────
+        # ── Estimator: same prior z̄₀ from the first measurement ──
+        # (built after reset; the Simscape link waits up to 120 s per reply,
+        #  the MHE build takes ~12 s)
+        y = measure(0)
+        print(f'Building {estimator.upper()}...')
+        est = make_estimator(estimator, Ts, project_thrust_lag_measurement(y), sensor_noise)
+        print(f'Ready — {est.name} at Ts = {Ts} s, MPC at Ts_mpc = {Ts_mpc} s '
+              f'(every {r_mpc} samples), |ω| ≤ {OMEGA_MPC_MOTOR:.2f} rad/s in the MPC, '
+              f'y from {"the plant" if own_y else "SensorSimulator"}.\n')
+
+        X, Z_hat, U, D_true, X_s, T_est, T_mpc, F_act, x_s, u_s = _loop(
+            est, mpc, plant, measure, y, x_ref, X, Z_hat, U, D_true, X_s,
+            T_est, T_mpc, F_act, n_sim, n_sub, r_mpc, N_mpc, Ts)
+    finally:
+        plant.close()
+
+    # Pad the last estimate slot for shape alignment with X in plots
+    Z_hat[-1] = Z_hat[-2]
+
+    if np.any(Z_hat[-1, nx:] != 0):
+        print_ss_target(x_ref, X_s[-1], u_s, Z_hat[-1, nx:])
+
+    print('\nSimulation complete.')
+    return {
+        'X': X, 'X_hat': Z_hat[:, :nx], 'D_hat': Z_hat[:, nx:],
+        'U': U, 'D_true': D_true, 'X_s': X_s, 'F_act': F_act,
+        'T_est': T_est, 'T_mpc': T_mpc, 'x_ref': x_ref,
+        'Ts': Ts, 'Ts_mpc': Ts_mpc,
+        'name': est.name, 'info': est.info(),
+    }
+
+
+def _loop(est, mpc, plant, measure, y, x_ref, X, Z_hat, U, D_true, X_s,
+          T_est, T_mpc, F_act, n_sim, n_sub, r_mpc, N_mpc, Ts):
+    nx = NXM
     for k in range(n_sim):
         t = k * Ts
 
         # 1. Measure (y₀ was taken above to build the prior)
         if k > 0:
-            y = sensor.measure(X[k])
+            y = measure(k)
 
         # 2. Estimate ẑ_k = [x̂_k; d̂_k]
         t0 = time.perf_counter()
@@ -225,39 +268,22 @@ def simulate(estimator:    str,
         U[k]   = u_k                             # ZOH between MPC updates
         X_s[k] = x_s
 
-        # 4. Plant step with TRUE disturbance (n_sub substeps, input held)
+        # 4. Plant step with the TRUE disturbance (set in the plant; logged
+        #    here), n_sub substeps, input held
         d_true    = get_disturbance(t)
         D_true[k] = d_true
-        for j in range(n_sub):
-            plant.set('x', x_plant)
-            plant.set('u', U[k])
-            plant.set('p', d_true)
-            plant.solve()
-            x_plant = quat_normalize(plant.get('x'))
-            F_act[k * n_sub + j + 1] = thrust_from_rotor(x_plant[NX:])
-        X[k+1] = rotor_to_thrust_state(x_plant)
+        X_sub     = plant.step(U[k])
+        F_act[k * n_sub + 1:(k + 1) * n_sub + 1] = thrust_from_rotor(X_sub[:, NX:])
+        X[k+1]    = rotor_to_thrust_state(X_sub[-1])
 
         # Progress log (once per second)
         if k % int(round(1.0 / Ts)) == 0:
             print(f'  step {k:3d}/{n_sim}  t={t:5.2f}s  |  '
                   f'px={X[k,0]:+.3f}(x_s={x_s[0]:+.3f})  |  '
                   f'v̂x={z_hat[3]:+.3f}(true:{X[k,3]:+.3f})  |  '
-                  f'd̂_fz={d_hat[2]:+.3f}(true:{d_true[2]:+.3f})')
+                  f'd̂_fz={d_hat[2]:+.3f}(true:{d_true[2]:+.3f})', flush=True)
 
-    # Pad the last estimate slot for shape alignment with X in plots
-    Z_hat[-1] = Z_hat[-2]
-
-    if np.any(Z_hat[-1, nx:] != 0):
-        print_ss_target(x_ref, X_s[-1], u_s, Z_hat[-1, nx:])
-
-    print('\nSimulation complete.')
-    return {
-        'X': X, 'X_hat': Z_hat[:, :nx], 'D_hat': Z_hat[:, nx:],
-        'U': U, 'D_true': D_true, 'X_s': X_s, 'F_act': F_act,
-        'T_est': T_est, 'T_mpc': T_mpc, 'x_ref': x_ref,
-        'Ts': Ts, 'Ts_mpc': Ts_mpc,
-        'name': est.name, 'info': est.info(),
-    }
+    return X, Z_hat, U, D_true, X_s, T_est, T_mpc, F_act, x_s, u_s
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -351,11 +377,12 @@ def print_summary(result: dict):
 # ─────────────────────────────────────────────────────────────────
 # Entry point shared by simulate_ekf.py / simulate_mhe.py
 # ─────────────────────────────────────────────────────────────────
-def run(kind: str):
-    """Simulate one estimator, save data + figures, print summary."""
-    r     = simulate(kind)
-    out   = results_dir(kind)
-    label = STAGE_LABEL[kind]
+def run(kind: str, plant=None, out: str | None = None, label: str | None = None) -> dict:
+    """Simulate one estimator, save data + figures, print summary.
+    plant / out / label: see simulate(); default results_dir(kind), STAGE_LABEL[kind]."""
+    r     = simulate(kind, plant=plant)
+    out   = out or results_dir(kind)
+    label = label or STAGE_LABEL[kind]
     x_ref = r['x_ref']
 
     save_result(r, out)
@@ -388,3 +415,4 @@ def run(kind: str):
                              title=f'{label} — Computation Time per Call',
                              save_path=f'{out}/solve_time.png')
     print_summary(r)
+    return r

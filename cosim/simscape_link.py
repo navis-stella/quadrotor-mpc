@@ -10,7 +10,7 @@ controller, acados) runs in WSL.
 
 WSL forwards Windows' localhost to sockets listening in WSL, so the block
 connects to 127.0.0.1. reset() starts MATLAB itself:
-    matlab -sd <simscape_plant> -batch "cosim_run(t_stop, h, port)"
+    matlab -sd <simscape_plant> -batch "cosim_run(t_stop, h, port, d)"
 (executable: $QUAD_MATLAB, default matlab.exe on the PATH WSL inherits).
 
 Lock step, exchange period h = Ts / n_sub, t_k = k·h:
@@ -64,6 +64,8 @@ class SimscapePlant:
         n_sub:    exchanges per sample (logging rate Ts / n_sub)
         t_end:    last exchange time [s] (the closed loop's n_sim · Ts)
         port:     TCP port
+        d:        constant disturbance [d_f (World); d_tau (body)] (6), as
+                  RotorPlant's d; block 'disturbance' in quadrotor.slx
         matlab:   MATLAB executable (default $QUAD_MATLAB or 'matlab.exe')
         connect_timeout: MATLAB start + model compile [s]
 
@@ -73,9 +75,11 @@ class SimscapePlant:
     """
 
     def __init__(self, Ts: float, n_sub: int, t_end: float, port: int = 50007,
-                 matlab: str | None = None, connect_timeout: float = 600.0):
+                 d: np.ndarray | None = None, matlab: str | None = None,
+                 connect_timeout: float = 600.0):
         self.Ts, self.n_sub, self.t_end, self.port = Ts, n_sub, t_end, port
         self.h       = Ts / n_sub
+        self.d       = np.zeros(6) if d is None else np.asarray(d, dtype=float)
         self.matlab  = matlab or os.environ.get('QUAD_MATLAB', 'matlab.exe')
         self.connect_timeout = connect_timeout
         self._srv = self._conn = self._proc = None
@@ -92,7 +96,8 @@ class SimscapePlant:
 
         # stop half an exchange after t_end: the exchange at t_end surely happens,
         # no later one does
-        cmd = 'cosim_run(%r, %r, %d)' % (self.t_end + 0.5 * self.h, self.h, self.port)
+        cmd = 'cosim_run(%r, %r, %d, [%s])' % (self.t_end + 0.5 * self.h, self.h, self.port,
+                                              ' '.join(repr(float(v)) for v in self.d))
         print(f'Starting MATLAB: {cmd}')
         self._proc = subprocess.Popen([self.matlab, '-sd', _windows_path(PLANT_DIR),
                                        '-batch', cmd])
