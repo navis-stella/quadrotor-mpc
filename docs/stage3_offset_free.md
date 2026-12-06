@@ -292,13 +292,13 @@ isolates the *correction mechanism*; detection delay after a disturbance onset i
 ![EKF disturbance estimation](../results/stage3_offsetfree/disturbance.png)
 
 Starting from $\hat d = 0$, the force estimates stay within $`5\%`$ of their true values from
-$1.15$ s ($\hat d_{fz}$), $1.7$ s ($\hat d_{fy}$) and $1.85$ s ($\hat d_{fx}$) on. On the way
-$\hat d_{fz}$ undershoots to $-3.27$ N and $\hat d_{fy}$ to $-0.37$ N. All of this happens well
+$1.15$ s ($\hat d_{fz}$), $1.7$ s ($\hat d_{fy}$) and $1.8$ s ($\hat d_{fx}$) on. On the way
+$\hat d_{fz}$ undershoots to $-3.2$ N and $\hat d_{fy}$ to $-0.36$ N. All of this happens well
 before $T_{\text{activate}}$, so the activation transient at $t = 5$ s is caused by the
 controller, not by the estimator. Over the last second of the run all six estimation errors
 are below $2 \cdot 10^{-6}$ (N and N·m).
 
-The torque estimates show short transients during the first half second, up to $0.07$ N·m in
+The torque estimates show short transients during the first second, up to $0.06$ N·m in
 $\hat d_{\tau y}$, and small bumps ($< 0.006$ N·m) at activation; no torque disturbance is
 injected. They come from the **motor-lag mismatch** ([§2.2](#22-augmented-ekf)): in the first
 $0.4$ s the commands jump between idle and full thrust, the rotor plant spins up more slowly
@@ -309,6 +309,11 @@ rotor. A replay of the same commands through a plant equal to the EKF's model co
 |---|---|---|
 | rotor plant (closed loop) | $0.039,\ 0.070,\ 0.0016$ | $-3.27$ |
 | plant = EKF model | $0.0003,\ 0.0008,\ 0.00006$ | $-2.94$ |
+
+(The replay predates the [rotor torque](quadrotor_model.md#motor-dynamics) in model and plant.
+With it the closed-loop transients are $0.034,\ 0.062,\ 0.015$ N·m. The yaw transient is ten
+times larger: the EKF's yaw row now contains the motors' reaction to the command, and while the
+commands jump between idle and full thrust the plant clips them and spins up differently.)
 
 The mismatch is real (the hardware has it too) and harmless here: it lasts only while the
 commands saturate, and $\hat d$ is clean long before it is used.

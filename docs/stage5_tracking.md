@@ -222,19 +222,26 @@ A smooth path from the origin to (8, 6, 2) m. The bends mark the reference switc
 
 | Leg | Peak speed | Attitude | Peak body rate |
 |---|---|---|---|
-| 0 → 5 s, $x$: 6 m | $v_x = 5.7$ m/s | pitch +64° then −35° | $q = +8.0$ / $-4.7$ rad/s |
-| 5 → 10 s, $y$: 6 m | $v_y = 5.7$ m/s | roll −64° then +35° | $p = -8.0$ / $+4.7$ rad/s |
-| 10 → 15 s, $x$: 2 m | $v_x = 3.1$ m/s | pitch +51° then −28° | $q = +5.5$ / $-4.3$ rad/s |
+| 0 → 5 s, $x$: 6 m | $v_x = 5.8$ m/s | pitch +71° then −35° | $q = +7.6$ / $-6.3$ rad/s |
+| 5 → 10 s, $y$: 6 m | $v_y = 5.8$ m/s | roll −73° then +35° | $p = -7.6$ / $+6.3$ rad/s |
+| 10 → 15 s, $x$: 2 m | $v_x = 3.2$ m/s | pitch +53° then −28° | $q = +5.8$ / $-4.6$ rad/s |
 
-The first two legs are mirror images of each other ($x$ and $y$ swap). Compared with the
-13-state version (pitch ≈ +65° / −35°, $q \approx 6.6$ rad/s) the speeds and tilts are the same, but the
-peak body rates are about 20 % higher: the thrust lag delays the torque, so the rate builds up
-for longer before the braking torque arrives.
+Compared with the 13-state version (pitch ≈ +65° / −35°, $q \approx 6.6$ rad/s) the speeds are the
+same and the tilts and peak body rates higher: the thrust lag delays the torque, so the rate builds
+up for longer before the braking torque arrives.
 
 - Each leg is a tilt–accelerate–tilt-back–brake maneuver: positive pitch accelerates along $+x$,
   negative roll along $+y$. All states return to rest at the end of each leg.
-- Yaw stays below 1.6° and $r$ below 0.09 rad/s although yaw is not constrained.
-- During the last leg $z$ dips to 1.92 m and overshoots to 2.03 m around the large tilt, then settles at 2 m.
+- **Yaw is excited by the rotor reaction.** Yaw is not constrained, and during the saturated
+  maneuvers it swings to +27.6° (first leg), −7.7° (second) and +7.8° (third), with $r$ up to
+  1.05 rad/s, before the MPC brings it back to 0. A pitch maneuver drives rotors 1 and 3 (same
+  spin direction) to opposite limits, a roll maneuver rotors 2 and 4. Since the rotor speed is
+  $`(f/k_f)^{1/2}`$, the speed-up and slow-down of a pair do not cancel, and the motors' reaction
+  $`J_R \sum_i s_i \dot\Omega_i`$ ([model](quadrotor_model.md#motor-dynamics)) yaws the drone while
+  every command sits on a limit and no authority is left to counter it. Without the rotor torque
+  in model and plant yaw stayed below 1.6°. Pitch and roll act on pairs of opposite spin, so the
+  first two legs are no longer mirror images.
+- During the last leg $z$ dips to 1.90 m around the large tilt, then settles at 2 m.
 
 ### 5.4 Motor thrusts
 
@@ -243,13 +250,13 @@ for longer before the braking torque arrives.
 Thin steps are the commands, thick lines the rotor thrust $k_f \Omega^2$. At each reference jump
 (0, 5, 10 s) the commands hit **both limits**: $F_{\max} \approx 7.35$ N during acceleration and the idle
 thrust $F_{\min} \approx 0.07$ N during braking. The rotors follow with the speed-loop lag, so the total
-rotor thrust peaks at 27.9 N, a little below $4 F_{\max} = 29.4$ N, against $mg = 9.81$ N. Between the jumps all four motors sit at $f_{\text{hover}} \approx 2.45$ N.
+rotor thrust peaks at 25.9 N, below $4 F_{\max} = 29.4$ N, against $mg = 9.81$ N. Between the jumps all four motors sit at $f_{\text{hover}} \approx 2.45$ N.
 The saturated, bang-bang-like profile is what a 6 m reference jump with a heavily weighted offset
 cost ($T = 50$) and no attitude or rate limits produces.
 
 ## 6. Observations and limitations
 
-- **Aggressive flight.** Tilt angles up to ≈ 64° and body rates up to 8 rad/s are fully
+- **Aggressive flight.** Tilt angles up to ≈ 73° and body rates up to 7.6 rad/s are fully
   admissible in this stage because no attitude or rate constraint is active. For smoother flights
   lower `T_OFFSET` (slower $p_a^\ast$) or add tilt / rate bounds.
 - **Nominal only.** There is no disturbance and no estimator. $g$ assumes $d = 0$, so

@@ -26,7 +26,7 @@ nonlinear robust MPC theory is used.
 | Prediction model | hover linearization of the thrust-lag model [x; f], $\dot q_w$ row removed (16 states), ZOH at $T_s = 0.05$ s |
 | Plant | `create_rotor_plant(Ts)` — rotor speeds, ESC loop, $f = k_f \Omega^2$, ERK4 (4 steps), $d(t) \in \mathbb D$ time-varying |
 | Feedback | full state (thrust states included) |
-| Horizon | $N = 80$, $T = 4$ s |
+| Horizon | $N = 100$, $T = 5$ s |
 | Solver | acados `SQP`, exact Hessian, `PARTIAL_CONDENSING_HPIPM`, `DISCRETE` dynamics |
 | Offline | `compute_tube_params.py` → `data/tube_params.npz` |
 | Entry point | `./run.sh stage8_tube/simulate_tube.py` → `results/stage8_tube/` |
@@ -105,6 +105,9 @@ simulation does. $w$ collects
 - the gyroscopic terms $\omega \times I \omega$,
 - the kinematic coupling of roll/pitch rates and tilt into $q_z$,
 - the **rotor loop** against the linear thrust lag (below),
+- the **rotor torque** beyond its linearization ([model](quadrotor_model.md#motor-dynamics)): the
+  gyroscopic torque $`J_R H [q, -p]`$ of an unbalanced rotor set and the curvature of the motors'
+  yaw reaction (below),
 - RK4 versus ZOH, and the normalization.
 
 $\mathbb W$ is the componentwise bound $\lvert w_j \rvert \le \bar w_j$ over $\mathbb X \times \mathbb U
@@ -149,9 +152,9 @@ The maximum is **searched, not proven**, in three steps:
 3. a local maximization of each $\pm w_j$ over the box (IPOPT), started from the best vertex and
    the best random sample.
 
-The result is multiplied by a margin of 1.1. In every component the random maximum stays 1–29 %
+The result is multiplied by a margin of 1.1. In every component the random maximum stays 13–27 %
 below the vertex maximum, as expected for a residual made of products of state and input. The local
-maximization finds values at most 0.13 % above the best vertex, so the vertices are not exactly
+maximization finds values at most 0.011 % above the best vertex, so the vertices are not exactly
 the maximizers, and the margin covers the difference many times over. It is the same kind of
 certificate as the Lipschitz check of Stage 2a.
 
@@ -189,13 +192,24 @@ regulation *around* the target, not aggressive flight.
 | | $p$ | $v$ | $q_{x,y}$ | $q_z$ | $\omega_{x,y}$ | $r$ | $f_i$ |
 |---|---|---|---|---|---|---|---|
 | $\bar w$ from $d$ only | $6.3 \cdot 10^{-5}$ | $2.5 \cdot 10^{-3}$ | $3.1 \cdot 10^{-5}$ | $1.6 \cdot 10^{-5}$ | $2.5 \cdot 10^{-3}$ | $1.3 \cdot 10^{-3}$ | 0 |
-| $\bar w$ sampled | $2.3 \cdot 10^{-4}$ | $9.8 \cdot 10^{-3}$ | $1.3 \cdot 10^{-3}$ | $1.7 \cdot 10^{-3}$ | $1.3 \cdot 10^{-2}$ | $1.3 \cdot 10^{-3}$ | $3.6 \cdot 10^{-3}$ |
-| ratio | 3.7 | 3.9 | 42 | 108 | 5.2 | 1.0 | — |
+| $\bar w$ sampled | $2.3 \cdot 10^{-4}$ | $9.8 \cdot 10^{-3}$ | $1.5 \cdot 10^{-3}$ | $1.8 \cdot 10^{-3}$ | $2.9 \cdot 10^{-2}$ | $1.0 \cdot 10^{-2}$ | $3.6 \cdot 10^{-3}$ |
+| ratio | 3.7 | 3.9 | 48 | 116 | 12 | 8.0 | — |
 
-The **linearization error dominates**: 3.7–5.2 times the effect of $d$ in $p, v, \omega$, and
-40–110 times in the attitude. The thrust residual is pure model error (the rotor loop). Only the yaw
-rate is almost pure $d$ (yaw torque is linear, and the gyroscopic term
-$`(I_{xx} - I_{yy})\, p\, q`$ vanishes for $I_{xx} = I_{yy}$).
+The **linearization error dominates**: 3.7–3.9 times the effect of $d$ in $p, v$, 8–12 times in the
+body rates and 50–120 times in the attitude. The thrust residual is pure model error (the rotor loop).
+
+**The rotor torque in $\mathbb W$.** Before the rotor torque was modelled, the body-rate residual
+was $`1.3 \cdot 10^{-2}`$ (roll, pitch) and $`1.3 \cdot 10^{-3}`$ (yaw, almost pure $d$). Both grew:
+
+- *Roll and pitch* (×2.3): the thrust-state box allows a held yaw torque of 0.012 N·m, i.e. a yaw
+  differential $`\sum_i s_i f_i`$ of 3.3 N. The rotor set is then unbalanced,
+  $`H = \sum_i s_i \Omega_i \approx 500`$ rad/s, and the gyroscopic torque $J_R H \omega$ at a roll
+  rate of 0.5 rad/s adds about 0.012 rad/s per sample. It is zero at hover, so the linear model
+  has none of it.
+- *Yaw* (×7.7): the motors' reaction $`J_R \sum_i s_i \dot\Omega_i`$ is linear in
+  $`(f_{\text{cmd},i})^{1/2}`$. The command lead for roll and pitch raises one rotor of a same-spin
+  pair and lowers the other, and the two speed changes do not cancel. This is the same curvature
+  that limits the QIH terminal set of [Stage 2a](stage2_terminal_cost.md#51-stage-2a--the-terminal-set).
 
 ## 3. The tube cross-section S
 
@@ -226,13 +240,13 @@ h_S(c) = (1 - \alpha)^{-1} \sum_{i=0}^{s-1} \sum_j \big\lvert (c^\top A_K^i)_j \
 ```
 
 For a box, $A_K^s \mathbb W \subseteq \alpha \mathbb W$ holds iff
-$`\lvert A_K^s \rvert \bar w \le \alpha \bar w`$ row by row. With $\alpha = 0.01$ this gives $s = 132$.
+$`\lvert A_K^s \rvert \bar w \le \alpha \bar w`$ row by row. With $\alpha = 0.01$ this gives $s = 133$.
 
 The formula is tight: the disturbance sequence $`w_i = \bar w \circ \mathrm{sign}((A_K^i)^\top c)`$
 drives $c^\top e$ to exactly $(1 - \alpha)\, h_S(c)$ after $s$ steps (checked by `--check` for 37
 rows: the 16 axes, the 13 state-constraint rows, the 4 command-wrench rows and the 4 lead rows).
 
-$S$ is a zonotope with $16 s = 2112$ generators and is far from a box: a point at 20 % of every axis
+$S$ is a zonotope with $16 s = 2128$ generators and is far from a box: a point at 20 % of every axis
 bound $h_S(e_j)$ can lie outside it. Membership is therefore tested exactly, by the gauge
 
 ```math
@@ -279,18 +293,20 @@ $w \in \mathbb W$. The MPC moves $z$ to the target.
 | | $v_{x,y}$ | $v_z$ | $q_{x,y}$ | $q_z$ | $\omega_{x,y}$ | $r$ |
 |---|---|---|---|---|---|---|
 | bound | 1.0 | 1.0 | 0.05 | 0.05 | 0.5 | 0.2 |
-| $h_S$ (tube) | 0.347 | 0.169 | 0.0358 | 0.0237 | 0.257 | 0.090 |
-| share | 0.35 | 0.17 | **0.72** | 0.47 | 0.51 | 0.45 |
-| tightened | 0.653 | 0.831 | 0.0142 | 0.0263 | 0.243 | 0.110 |
+| $h_S$ (tube) | 0.404 | 0.169 | 0.0433 | 0.0166 | 0.344 | 0.106 |
+| share | 0.40 | 0.17 | **0.87** | 0.33 | 0.69 | 0.53 |
+| tightened | 0.597 | 0.831 | 0.0067 | 0.0334 | 0.156 | 0.094 |
 
 | wrench rows | $\delta T$ | $\tau_{x,y}$ | $\tau_z$ |
 |---|---|---|---|
-| commands $\mathbb U$: bound / $h_{KS}$ / share / tightened | 0.6 / 0.329 / 0.55 / 0.271 | 0.05 / 0.019 / 0.38 / 0.031 | 0.012 / 0.0051 / 0.43 / 0.0069 |
-| thrust states: bound / $h_S$ / share / tightened | 0.6 / 0.345 / 0.57 / 0.255 | 0.05 / 0.020 / 0.39 / 0.031 | 0.012 / 0.0051 / 0.43 / 0.0069 |
-| lead: bound / $h$ / share / tightened | 0.15 / 0.076 / 0.51 / 0.074 | 0.03 / 0.019 / 0.62 / 0.011 | 0.003 / 0.0021 / **0.69** / 0.0009 |
+| commands $\mathbb U$: bound / $h_{KS}$ / share / tightened | 0.6 / 0.329 / 0.55 / 0.271 | 0.05 / 0.027 / 0.54 / 0.023 | 0.012 / 0.0084 / 0.70 / 0.0036 |
+| thrust states: bound / $h_S$ / share / tightened | 0.6 / 0.345 / 0.57 / 0.255 | 0.05 / 0.027 / 0.54 / 0.023 | 0.012 / 0.0085 / 0.71 / 0.0035 |
+| lead: bound / $h$ / share / tightened | 0.15 / 0.076 / 0.51 / 0.074 | 0.03 / 0.026 / 0.86 / 0.0041 | 0.003 / 0.0027 / **0.89** / 0.0003 |
 
-The position cross-section is $\pm 0.28$ m horizontally and $\pm 0.14$ m vertically. The tube takes up
-to 72 % of a bound (the tilt): the tightened tilt is only 1.6°.
+The position cross-section is $\pm 0.33$ m horizontally and $\pm 0.14$ m vertically. The tube takes up
+to 89 % of a bound (the yaw lead) and 87 % of the tilt: the tightened tilt is only 0.77°. Before the
+rotor torque was modelled the largest share was 0.72 (tilt, 1.6°); the larger body-rate residual
+spreads through $A_K$ into the tilt and, through $K$, into the torque and lead rows.
 
 ## 4. Nominal MPC and terminal ingredients
 
@@ -317,12 +333,13 @@ to 72 % of a bound (the tilt): the tightened tilt is only 1.6°.
   $S$), so $V_f(z^+) - V_f(z) = -\ell(z, K_f z)$ under $v = K_f z$ and every sublevel set is
   invariant. $\alpha_f$ is the largest level with the ellipsoid inside $\bar{\mathbb X}$,
   $M K_f z \in \bar{\mathbb U}$ and $M(K_f - E_f) z$ inside the tightened lead box, in closed form
-  (the support function of an ellipsoid). Result: $\alpha_f = 1.71$, semi-axes 0.21 m in position and
-  0.11 m/s in velocity.
-- **Horizon.** The tightened tilt of 1.6° allows about 0.28 m/s² of lateral acceleration. A
-  rest-to-rest move of 1.3 m then takes about 4 s. The feasibility of the first OCP was checked with
-  CVXPY + Clarabel for $N = 60, 80, 100, 120$: $N = 60$ (3 s) is infeasible, $N = 80$ (4 s) is
-  feasible and is used. On the 13-state model the tightened tilt was 2.8° and $N = 60$ sufficed.
+  (the support function of an ellipsoid). Result: $\alpha_f = 1.77$, semi-axes 0.19–0.21 m in
+  position and 0.07–0.09 m/s in velocity.
+- **Horizon.** The tightened tilt of 0.77° allows about 0.13 m/s² of lateral acceleration, so a
+  rest-to-rest move of 1.3 m takes 6 s or more. The first OCP is infeasible for $N = 80$ (4 s)
+  and feasible from $N = 100$ (5 s, checked with acados for 80–160), which is used. Without the
+  rotor torque the tightened tilt was 1.6° and $N = 80$ sufficed (CVXPY + Clarabel: $N = 60$
+  infeasible); on the 13-state model it was 2.8° and $N = 60$.
 - **Recursive feasibility** is the nominal argument. The nominal model is exact for $z$, so the
   shifted solution with $v_N = K_f z_N$ is feasible at the next sample. If a solve does not
   converge, the controller applies exactly this candidate (`shifted_candidate`), and the
@@ -375,22 +392,22 @@ All figures are in `results/stage8_tube/`; the numbers are printed by `summarize
 | gauge $\max \gamma(e)$, every 5th sample | 0.21 | $\le 1$: $e \in S$ (exact) |
 | $`\max \lvert e_j \rvert / h_S(e_j)`$, 16 axes | 0.18 (worst $p_z$) | $\le 1$: what $\mathbb X \ominus S$ uses |
 | $`\max \lvert (M K e)_i \rvert / h_{KS,i}`$, 4 wrench rows | 0.20 | $\le 1$: what $\mathbb U \ominus K S$ uses |
-| $`\max \lvert x_j \rvert / \mathbb X_j`$, 13 rows | 0.31 | $\le 1$: $x \in \mathbb X$ |
+| $`\max \lvert x_j \rvert / \mathbb X_j`$, 13 rows | 0.21 | $\le 1$: $x \in \mathbb X$ |
 | $`\max \lvert z_j \rvert / \bar{\mathbb X}_j`$ | 1.00 | $\le 1$: $z \in \bar{\mathbb X}$ |
-| $`\max \lvert \nu_i \rvert / \mathbb U_i`$ | 0.22 | $\le 1$: $u \in \mathbb U$ |
-| $`\max \lvert M(u - \delta f)_i \rvert / \Delta\bar\nu_i`$ | 0.38 | $\le 1$: command lead |
-| $`\max \lvert w_j \rvert / \bar w_j`$ | 0.88 (worst $r$) | $\le 1$: realized $w \in \mathbb W$ |
-| thrust commands | $[2.39, 2.53]$ N | |
-| $`\lVert p - p_{\text{ref}} \rVert`$, last 5 s | ≤ 42 mm | tube $\pm 0.28 / 0.28 / 0.14$ m |
-| MPC time mean / max | 4 / 35 ms (wall-clock on WSL, varies between runs) | budget 50 ms |
+| $`\max \lvert \nu_i \rvert / \mathbb U_i`$ | 0.14 | $\le 1$: $u \in \mathbb U$ |
+| $`\max \lvert M(u - \delta f)_i \rvert / \Delta\bar\nu_i`$ | 0.34 | $\le 1$: command lead |
+| $`\max \lvert w_j \rvert / \bar w_j`$ | 0.27 (worst $p_z$) | $\le 1$: realized $w \in \mathbb W$ |
+| thrust commands | $[2.39, 2.51]$ N | |
+| $`\lVert p - p_{\text{ref}} \rVert`$, last 5 s | ≤ 48 mm | tube $\pm 0.33 / 0.33 / 0.14$ m |
+| MPC time mean / max | 9 / 145 ms (wall-clock on WSL while other jobs ran; varies between runs) | budget 50 ms |
 
 ### 7.1 State, nominal and tube
 
 ![tube states](../results/stage8_tube/tube_states.png)
 
-- The nominal (green, dashed) reaches the target in about 7 s. Its roll and pitch touch the
+- The nominal (green, dashed) reaches the target in about 10 s. Its roll and pitch touch the
   tightened tilt bound $\bar{\mathbb X}$ (orange) at $t \approx 0.5$ s. That is the 1.00 in the
-  table: the MPC uses all the room it has, and with 1.6° that is not much.
+  table: the MPC uses all the room it has, and with 0.77° that is not much.
 - The true state (blue) stays inside the green band $z \pm h_S$ everywhere, and far inside it: the
   largest error is 18 % of the cross-section. After the transient, $x$ keeps moving around the
   target because $d$ jumps between vertices, and the motion stays a fraction of the tube.
@@ -405,7 +422,7 @@ All figures are in `results/stage8_tube/`; the numbers are printed by `summarize
 At $t = 0$ the error is zero, so the applied wrench equals the nominal one. Afterwards the feedback
 $K e$ makes up most of the input: the nominal is $\approx 0$ after 2 s and the applied wrench follows
 the disturbance. The saw-tooth in $\delta T$ is the ancillary feedback answering each new vertex of
-$d_{fz}$ every 0.5 s. The commanded wrench uses at most 22 % of $\mathbb U$.
+$d_{fz}$ every 0.5 s. The commanded wrench uses at most 14 % of $\mathbb U$.
 
 ### 7.3 The inequalities behind the guarantee
 
@@ -414,10 +431,11 @@ $d_{fz}$ every 0.5 s. The commanded wrench uses at most 22 % of $\mathbb U$.
 - **Left**: the error against the tube. The curves are the shares along the axes (the thrust
   states $f$ in brown), the black dots the exact gauge $\gamma(e)$. The gauge lies above the axis
   shares, as it must, and stays below 0.22: $e \in S$ with a factor of 4–5 to spare.
-- **Middle**: the realized one-step model error. The yaw-rate component sits at 0.88, close to
-  $1/1.1$. Its $\bar w$ is almost pure $d$, and $d$ is always at a vertex, so only the margin
-  separates it from the bound. $p$ and $v$ stay at 25 %, $q_v$ at 2 % and the thrust states near
-  0 % of $\bar w$: the rotor-loop error is quadratic in the lead, and near hover the lead is small.
+- **Middle**: the realized one-step model error. $p$ and $v$ stay at about 25 %, $\omega$ at 11 %,
+  $q_v$ at 2 % and the thrust states near 0 % of $\bar w$: the rotor-loop error is quadratic in the
+  lead, and near hover the lead is small. Without the rotor torque the yaw-rate component sat at
+  0.88, since its $\bar w$ was almost pure $d$; now the rotor reaction's curvature dominates that
+  bound, and it is not excited near hover.
   The sampled bound is the worst case over all of $\mathbb X \times \mathbb U$, and this flight stays
   near hover.
 - **Right**: the disturbance sign pattern.
@@ -453,8 +471,10 @@ there only to keep it bounded.
 ## 9. Observations and limitations
 
 - **The motor model costs tilt.** On the 13-state model (thrusts as input) the tube took 51 % of
-  the tilt bound, here 72 %. The extra states add residual and the thrust lag slows the feedback,
-  so the tightened tilt drops from 2.8° to 1.6°, and the horizon has to grow from 3 to 4 s.
+  the tilt bound, with the thrust lag 72 %, with the rotor torque 87 %. The extra states add
+  residual and the thrust lag slows the feedback; the rotor torque adds a gyroscopic and a yaw
+  residual that the linear model cannot see. The tightened tilt drops from 2.8° to 1.6° to 0.77°,
+  and the horizon has to grow from 3 to 4 to 5 s.
 - **The nominal does not see the state.** In this form (Rawlings, Mayne & Diehl, §3.5) $z$ evolves
   on its own from $z_0 = x_0$. If $x$ drifts inside the tube, the MPC does not re-plan; the
   ancillary law alone corrects it. Mayne et al. (2005) make $z_0$ a decision variable with the

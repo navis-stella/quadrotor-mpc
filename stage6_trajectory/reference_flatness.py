@@ -191,34 +191,161 @@ def horizon_xu(ref_gen, t0: float, N: int, dt: float, d_hat=None):
 # ─────────────────────────────────────────────────────────────────
 # Motor-dynamics extension (Stage 6 on the thrust-lag model)
 # ─────────────────────────────────────────────────────────────────
-H_DIFF = 1e-4      # [s] step of the central difference for the thrust rate
+H_DIFF   = 1e-4    # [s] step of the central difference for the thrust rate
+N_GYRO   = 3       # fixed-point iterations for the gyroscopic torque (contracts by ~1e-3)
+N_NEWTON = 4       # Newton steps for the yaw-differential rate ċ (quadratic from a close start)
+EPS_C    = 1e-6    # [N] step of the central difference for ∂f/∂c
+_M_INV   = np.linalg.inv(qm.MIXER)
 
 
-def motor_horizon(ref_gen, t0: float, N: int, dt: float, d_hat=None):
+def _rotor_speed(f):
+    return np.sqrt(np.maximum(f, qm.F_SQRT_FLOOR) / qm.K_F)
+
+
+def _thrusts(wrench, w, c):
+    """Rotor thrusts f (…, 4) for the required wrench [T, τ] (…, 4), body rates w (…, 3)
+    and yaw differential c = Σ sᵢfᵢ (…): the T, τx, τy rows of
+        MIXER f = [T; τx − J_R H q; τy + J_R H p; ·],   H = Σ sᵢ√(fᵢ/k_f),
+    with the yaw row replaced by Σ sᵢfᵢ = c (the yaw channel has its own dynamics,
+    see motor_horizon). The gyroscopic term is iterated (|J_R H ω| ≪ |τ|)."""
+    c   = np.asarray(c, float)
+    rhs = np.array(wrench, float, copy=True)
+    rhs[..., 3] = qm.c_tau * c                     # MIXER row 4 = c_tau·sᵀ
+    f = rhs @ _M_INV.T
+    for _ in range(N_GYRO):
+        H = qm.J_ROTOR * (_rotor_speed(f) @ qm.SPIN)
+        rhs[..., 1] = wrench[..., 1] - H * w[..., 1]
+        rhs[..., 2] = wrench[..., 2] + H * w[..., 0]
+        f = rhs @ _M_INV.T
+    return f
+
+
+def _yaw_rate_eq(f, f_dot0, df_dc, c, tau_z):
+    """ċ from the yaw row of the MPC model on the reference,
+        c_tau·c + J_R Σ sᵢ Ω̇ᵢ = τ_z,   Ω̇ᵢ = (√((fᵢ + τ_m ḟᵢ)/k_f) − √(fᵢ/k_f)) / τ_m,
+    where ḟ = ḟ⁰ + (∂f/∂c)·ċ (ḟ⁰: thrust rate at fixed c; ∂f/∂c ≈ s/4, since
+    MIXER⁻¹ e₄ c_tau = s/4, up to the gyroscopic term). Monotone in ċ → Newton.
+    Batched: f, f_dot0, df_dc (…, 4); c, tau_z (…)."""
+    om  = _rotor_speed(f)
+    rhs = (tau_z - qm.c_tau * c) * qm.TAU_MOTOR / qm.J_ROTOR       # Σ sᵢ(Ω_cmd,i − Ωᵢ)
+    cd  = rhs * 2.0 * np.sqrt(qm.K_F * np.maximum(f.mean(-1), qm.F_SQRT_FLOOR)) / qm.TAU_MOTOR
+    for _ in range(N_NEWTON):
+        arg = f + qm.TAU_MOTOR * (f_dot0 + df_dc * cd[..., None])
+        g   = (_rotor_speed(arg) - om) @ qm.SPIN - rhs
+        dg  = np.sum(qm.SPIN * df_dc * qm.TAU_MOTOR
+                     / (2.0 * np.sqrt(qm.K_F * np.maximum(arg, qm.F_SQRT_FLOOR))), axis=-1)
+        cd  = cd - g / dg
+    return cd
+
+
+def _f_and_rate(W, W_p, W_m, w, w_p, w_m, c):
+    """Thrusts f, thrust rate ḟ and ċ at wrench W (…, 4), body rate w (…, 3) and yaw
+    differential c (…); W_p/W_m, w_p/w_m are the same at t ± H_DIFF. The five thrust
+    maps (t, t ± H_DIFF at fixed c, c ± EPS_C) go through ONE batched _thrusts call."""
+    c   = np.asarray(c, float)
+    cs  = np.stack([c, c, c, c + EPS_C, c - EPS_C])
+    Fs  = _thrusts(np.stack([W, W_p, W_m, W, W]), np.stack([w, w_p, w_m, w, w]), cs)
+    f   = Fs[0]
+    fd0 = (Fs[1] - Fs[2]) / (2.0 * H_DIFF)
+    dfdc = (Fs[3] - Fs[4]) / (2.0 * EPS_C)
+    cd  = _yaw_rate_eq(f, fd0, dfdc, c, W[..., 3])
+    return f, fd0 + dfdc * cd[..., None], cd
+
+
+def motor_horizon(ref_gen, t0: float, N: int, dt: float, d_hat=None,
+                  c0: float | None = None, return_c: bool = False):
     """
     Reference of the thrust-lag model at the OCP stages t0 + k·dt, k = 0..N:
 
-        X_r (N+1, 17) = [x_r; f_r]          f_r = u_r of the rigid-body map (the rotor THRUST)
+        X_r (N+1, 17) = [x_r; f_r]          f_r = the rotor THRUSTS
         U_r (N+1, 4)  = f_cmd,r = f_r + τ_m·ḟ_r
 
     The thrust states lag the command, ḟ = (f_cmd − f)/τ_m, so the command
-    that makes the rotors produce f_r(t) leads it by τ_m·ḟ_r. With it,
-    (X_r, U_r) is an exact trajectory of the MPC's model and the stage cost
-    vanishes on the reference.
+    that makes the rotors produce f_r(t) leads it by τ_m·ḟ_r.
+
+    Rotor torque (quadrotor_model.rotor_torque). The MPC model adds
+    τ_rot = J_R [H q, −H p, Σ sᵢΩ̇ᵢ] to the mixer torques. The x, y rows are
+    algebraic in f (gyroscopic, _thrusts). The z row is not: with
+    c = Σ sᵢfᵢ the yaw differential,
+        c_tau·c + J_R Σ sᵢ Ω̇ᵢ(f, ḟ) = τ_z,r(t)            (≈ c_tau c + J_R k_h ċ)
+    — a stable first-order ODE in c (time constant J_R k_h / c_tau ≈ 0.39 s):
+    with rotor inertia the yaw differential is no longer fixed by the flat
+    outputs, it is an internal state of the reference. It is integrated with
+    RK4 over the horizon (stage values on the dt/2 grid) from c0: a float
+    c(t0), or an array with c at the first m nodes, which are kept, and only
+    nodes m..N are integrated (MotorReference passes the overlap with the
+    previous horizon, so the reference is one trajectory along the timeline
+    and each call integrates one new interval). c0 = None starts from the
+    rigid-body value (exact at rest, e.g. t0 = 0 in hover). With it, (X_r, U_r)
+    is an exact trajectory of the MPC's model and the stage cost vanishes on
+    the reference. f_r and ḟ_r are evaluated at all nodes in one batch.
 
     ḟ_r needs one derivative beyond snap (through the body angular
     acceleration), which the generator does not provide; it is taken as a
-    central difference of the analytic map with step H_DIFF (times before 0
+    central difference of the map at fixed c with step H_DIFF (times before 0
     clamp to rest, so t0 = 0 works). Truncation error O(H_DIFF²).
+
+    return_c: also return c (N+1,) at the nodes.
     """
-    t = t0 + dt * np.arange(N + 1)
-    out = flat_to_state_input(ref_gen.sample(t), d_hat)
-    u_p = flat_to_state_input(ref_gen.sample(t + H_DIFF), d_hat).u_r
-    u_m = flat_to_state_input(ref_gen.sample(t - H_DIFF), d_hat).u_r
-    f_dot = (u_p - u_m) / (2.0 * H_DIFF)
-    X_r = np.concatenate([out.x_r, out.u_r], axis=-1)
-    U_r = out.u_r + qm.TAU_MOTOR * f_dot
-    return X_r, U_r
+    tg  = t0 + 0.5 * dt * np.arange(2 * N + 1)                    # nodes and RK midpoints
+    out = flat_to_state_input(ref_gen.sample(tg), d_hat)
+    o_p = flat_to_state_input(ref_gen.sample(tg + H_DIFF), d_hat)
+    o_m = flat_to_state_input(ref_gen.sample(tg - H_DIFF), d_hat)
+    wr  = lambda o: np.concatenate([np.atleast_2d(o.T).T, o.tau], axis=-1)
+    W, W_p, W_m = wr(out), wr(o_p), wr(o_m)
+    w, w_p, w_m = out.x_r[:, 10:13], o_p.x_r[:, 10:13], o_m.x_r[:, 10:13]
+
+    cdot = lambda i, c: _f_and_rate(W[i], W_p[i], W_m[i], w[i], w_p[i], w_m[i], c)[2]
+
+    C = np.zeros(N + 1)
+    c_init = np.atleast_1d(qm.SPIN @ out.u_r[0] if c0 is None else np.asarray(c0, float))
+    m = min(len(c_init), N + 1)
+    C[:m] = c_init[:m]
+    for k in range(m - 1, N):                                     # RK4 only over the new nodes
+        i, c = 2 * k, C[k]
+        k1 = cdot(i, c)
+        k2 = cdot(i + 1, c + 0.5 * dt * k1)
+        k3 = cdot(i + 1, c + 0.5 * dt * k2)
+        k4 = cdot(i + 2, c + dt * k3)
+        C[k + 1] = c + dt / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+
+    F, Fd, _ = _f_and_rate(W[::2], W_p[::2], W_m[::2], w[::2], w_p[::2], w_m[::2], C)
+    X_r = np.concatenate([out.x_r[::2], F], axis=-1)
+    U_r = F + qm.TAU_MOTOR * Fd
+    return (X_r, U_r, C) if return_c else (X_r, U_r)
+
+
+class MotorReference:
+    """motor_horizon along the timeline: keeps the yaw differential c of the last
+    horizon and starts the next one (t0 + dt) from it, so successive horizons are
+    pieces of ONE reference trajectory (c is an internal state, see motor_horizon).
+    The nodes shared with the previous horizon keep their c, so each call integrates
+    one new interval. With a time-varying d̂ (Stage 6) a node's c was integrated
+    under the estimate of the call that added it; f_r, ḟ_r use the current d̂.
+
+        mref = MotorReference(ref_gen)
+        X_r, U_r = mref(t0, N, dt, d_hat)
+    """
+
+    def __init__(self, ref_gen):
+        self.ref_gen = ref_gen
+        self._c = {}
+
+    @staticmethod
+    def _key(t):
+        return int(round(t * 1e6))
+
+    def __call__(self, t0: float, N: int, dt: float, d_hat=None):
+        known = []
+        for k in range(N + 1):                       # overlap with the previous horizon
+            c = self._c.get(self._key(t0 + k * dt))
+            if c is None:
+                break
+            known.append(c)
+        c0 = np.array(known) if known else None
+        X_r, U_r, C = motor_horizon(self.ref_gen, t0, N, dt, d_hat, c0=c0, return_c=True)
+        self._c = {self._key(t0 + k * dt): C[k] for k in range(N + 1)}
+        return X_r, U_r
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -254,6 +381,27 @@ def _open_loop(ref_gen, d_hat, d_true, h=2e-3):
         X[k + 1] = x
     ref_x = out.x_r[::2]
     return tt[::2], X, ref_x, out
+
+
+def _open_loop_motor(ref_gen, h=2e-3):
+    """RK4 flight of the MPC model (create_thrust_lag_model: thrust lag + rotor torque)
+    with the command U_r of motor_horizon fed in continuously."""
+    import casadi as ca
+    mdl = qm.create_thrust_lag_model()
+    f = ca.Function("f", [mdl.x, mdl.u], [mdl.f_expl_expr])
+    n = int(np.floor(ref_gen.duration / h))
+    X_r, U_r = motor_horizon(ref_gen, 0.0, 2 * n, 0.5 * h)       # at t_k, t_k + h/2, ...
+    x = X_r[0].copy()
+    X = np.zeros((n + 1, qm.NXM)); X[0] = x
+    for k in range(n):
+        u0, um, u1 = U_r[2 * k], U_r[2 * k + 1], U_r[2 * k + 2]
+        k1 = f(x, u0).full().ravel()
+        k2 = f(x + 0.5 * h * k1, um).full().ravel()
+        k3 = f(x + 0.5 * h * k2, um).full().ravel()
+        k4 = f(x + h * k3, u1).full().ravel()
+        x = x + h / 6.0 * (k1 + 2 * k2 + 2 * k3 + k4)
+        X[k + 1] = x
+    return X, X_r[::2], U_r[::2]
 
 
 def self_test(ref_gen=None, verbose: bool = True) -> dict:
@@ -298,6 +446,22 @@ def self_test(ref_gen=None, verbose: bool = True) -> dict:
         pe, ve, qe, we = res[key]
         assert max(pe, ve, we) < 1e-6 and qe < 1e-3, f"open-loop flight ({key}) does not reproduce the reference"
     assert res["with d, d_hat = 0 [control, must fail]"][0] > 1e-2, "test is not sensitive to d"
+
+    # 4b) motor model: fly f_cmd,r = U_r of motor_horizon through the thrust-lag model WITH the
+    #     rotor torque — reproduces [x_r; f_r] only if the rotor torque was taken off the wrench
+    X, Xr, Ur = _open_loop_motor(ref_gen)
+    pe = np.max(np.linalg.norm(X[:, :3] - Xr[:, :3], axis=1))
+    qe = np.degrees(np.max(_quat_angle(X[:, 6:10], Xr[:, 6:10])))
+    we = np.max(np.linalg.norm(X[:, 10:13] - Xr[:, 10:13], axis=1))
+    fe = np.max(np.abs(X[:, 13:] - Xr[:, 13:]))
+    f_rigid = flat_to_state_input(ref_gen.sample(np.linspace(0.0, ref_gen.duration, len(Xr)))).u_r
+    d_rot = np.max(np.abs(Xr[:, 13:] - f_rigid))
+    if verbose:
+        print(f"  open-loop {'motor model + rotor torque':40s} max |dp| {pe:9.2e} m   "
+              f"dq {qe:9.2e} deg   |dw| {we:9.2e} rad/s   |df| {fe:9.2e} N")
+        print(f"  rotor-torque correction of f_r : max {d_rot:.2e} N")
+    assert pe < 1e-4 and qe < 1e-2 and we < 1e-4 and fe < 1e-4, \
+        "motor_horizon is not a trajectory of the motor model (rotor torque)"
 
     # 5) envelope
     om = np.max(np.abs(o.x_r[:, 10:]), axis=0)

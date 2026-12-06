@@ -64,7 +64,7 @@ from core.quadrotor_model                      import (create_rotor_plant, rotor
                                                        quat_normalize,
                                                        OMEGA_MAX, F_MIN, F_MAX, NX, NXM, NU, ND)
 from stage6_trajectory.reference_generate      import HelixReference
-from stage6_trajectory.reference_flatness      import motor_horizon
+from stage6_trajectory.reference_flatness      import MotorReference
 import stage6_trajectory.ocp_config_trajectory as traj
 import stage7_obstacle.ocp_config_obstacle     as obs
 from stage7_obstacle.ocp_config_obstacle       import Pillar, R_DRONE, MARGIN
@@ -119,7 +119,8 @@ def simulate(gamma: float = None, verbose: bool = True) -> dict:
     (status ∉ {0, 2}) is counted; its first command is still applied,
     clipped to the motor limits (u_r if not finite).
     """
-    X_r0, U_r0 = motor_horizon(REF, 0.0, N, TS)
+    mref = MotorReference(REF)                      # carries the yaw-differential state c
+    X_r0, U_r0 = mref(0.0, N, TS)
     x0      = X_r0[0]                                # at rest at the origin, rotors at hover
     x_plant = thrust_to_rotor_state(x0)
     kind = 'distance constraint' if gamma is None else f'DCBF, γ = {gamma:g}'
@@ -145,7 +146,7 @@ def simulate(gamma: float = None, verbose: bool = True) -> dict:
 
         # 1. Reference over the horizon + NMPC (full state feedback)
         t0  = time.perf_counter()
-        Xr_h, Ur_h = motor_horizon(REF, t, N, TS)
+        Xr_h, Ur_h = mref(t, N, TS)
         if k > 0:
             obs.shift_warm_start(solver, Xr_h, Ur_h, N, PILLARS)
         traj.set_trajectory(solver, Xr_h, Ur_h, d0, N)

@@ -228,12 +228,12 @@ All figures are in `results/stage7a_obst_dist/`; the numbers are printed by `sum
 | failed OCP calls | 0 / 457 |
 | min gap to a pillar, at the samples | 50.0 mm ($= \delta$) |
 | min gap between the samples (straight segments) | 47.4 mm |
-| max pillar slack | $5 \cdot 10^{-12}$ m² |
+| max pillar slack | $4 \cdot 10^{-12}$ m² |
 | $\lVert p - p_r \rVert$ RMS / max | 176 / 351 mm (deliberate) |
 | max tilt | 26.4° (reference 17.5°) |
 | max $\lvert\omega\rvert$ | 1.02 rad/s (soft bound 1.70, never reached) |
-| thrust commands / rotor thrust | $`[2.07,\, 5.22]`$ / $`[2.08,\, 4.81]`$ N, never saturated |
-| MPC time mean / p99 / max | 8.7 / 15.2 / 21.8 ms (budget 50 ms) |
+| thrust commands / rotor thrust | $`[2.05,\, 5.20]`$ / $`[2.10,\, 4.79]`$ N, never saturated |
+| MPC time mean / p99 / max | 7.9 / 17.2 / 25.9 ms (budget 50 ms) |
 
 Compared with the 13-state version (tag `stage7`: 188 / 378 mm, 25.9° tilt, body rates at the
 1.8 rad/s bound in 1.7 % of the samples) the flight keeps the same margin and sides but swerves
@@ -299,14 +299,15 @@ the top view shows the true horizontal clearance.
 
 - Roll reaches 25.3° and pitch 17.4° during the swerves, against 17.5° on the reference.
 - The body rates stay at or below 1.02 rad/s, never at the soft bound of 1.7 rad/s.
-- The thrust commands stay in $`[2.07,\, 5.22]`$ N and the rotor thrust in $`[2.08,\, 4.81]`$ N, far from
+- The thrust commands stay in $`[2.05,\, 5.20]`$ N and the rotor thrust in $`[2.10,\, 4.79]`$ N, far from
   both limits $`[0.07,\, 7.36]`$ N. The rotors smooth the command steps through the speed loop.
 
 ### 8.6 Computation time
 
-The mean MPC time rises from 4.9 ms (Stage 6 nominal) to 8.7 ms, with the flatness map run three
-times per call (Stage 6) and three constraint rows per node. The maximum, 22 ms, stays below the
-50 ms sample time. As in Stage 6, the times are wall-clock times on WSL and vary between runs.
+The mean MPC time is 7.9 ms, with the motor reference of Stage 6 (`MotorReference`, one new
+interval of the yaw-differential ODE per call) and three constraint rows per node. The maximum,
+26 ms, stays below the 50 ms sample time. As in Stage 6, the times are wall-clock times on WSL
+and vary between runs (this run shared the CPU with other jobs).
 
 ## 9. Observations and limitations
 

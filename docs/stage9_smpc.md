@@ -126,10 +126,12 @@ Constraints:
 | tilt (4 rows) | $\lvert q_x \rvert, \lvert q_y \rvert \le 0.15$ (≈ 17°) | 0.05 each |
 | commands (8 rows) | $F_{\min} \le f_{\text{cmd},i} \le F_{\max}$ (the rotor plant clips to this box) | hard at $k = 0$, 0.05 for $k \ge 1$ |
 
-Offline result (`compute_smpc_params.py`): $\rho(A_K) = 0.960$; the wall back-off grows from 1 mm
+Offline result (`compute_smpc_params.py`): $\rho(A_K) = 0.959$; the wall back-off grows from 1 mm
 at $k = 1$ to 72 mm at $k = N$ (stationary value 72.2 mm), the tilt bound shrinks from 0.150 to
-0.136, the command box by at most 0.16 N. On the 13-state model (thrusts as input) the stationary
-wall back-off was 67 mm: the thrust lag makes the feedback slightly slower.
+0.136, the command box by at most 0.14 N. On the 13-state model (thrusts as input) the stationary
+wall back-off was 67 mm: the thrust lag makes the feedback slightly slower. The rotor torque
+changes only the yaw rows of $(A, B)$ (the command reaches the yaw rate directly); the wall and
+tilt back-offs are unchanged to 0.1 mm, the command back-off shrinks from 0.16 N.
 
 **Self-test** (`--check`): 20 000 realizations of the error system through the nonlinear rotor
 plant, open loop over the horizon. The sample standard deviations match the predicted ones (the square
@@ -166,14 +168,14 @@ frequency at every sample.
 | Quantity | Value |
 |---|---|
 | OCP status ≠ 0 | 0 / 60 000 |
-| Solves that needed the soft rows | 31 / 60 000 (largest slack 5.4 mm) |
+| Solves that needed the soft rows | 32 / 60 000 (largest slack 5.5 mm) |
 | Wall violation frequency, worst sample | 0.33 % (β = 5 %) |
 | Wall violation frequency, mean for $t \ge 4$ s | 0.02 % |
 | Tilt violation frequency, worst sample | 0.33 % on $-q_y$ (one run), 0 on the other three rows |
 | Thrust commands | 0.074 … 7.357 N, inside $[F_{\min}, F_{\max}] = [0.074, 7.357]$ |
 | Commands on the box | 0.01 % of the samples (6 of 60 000, in 5 runs, all at $t \in [3.0, 6.75]$ s) |
 | Distance to the wall, $t \ge 4$ s | mean 55 mm, std 25 mm |
-| Solver time | mean 6 ms, max 56 ms (one SQP step; wall-clock on WSL, the max is a single outlier) |
+| Solver time | mean 10 ms, max 101 ms (one SQP step; wall-clock on WSL while other jobs shared the CPU, the max is a single outlier) |
 
 ![chance constraints](../results/stage9_smpc/chance_constraints.png)
 
@@ -209,7 +211,7 @@ time for both factors.
   show short tilt spikes in steady state, when a gust pushes towards the wall and the soft
   constraint is close to active. In 5 of 300 runs such a spike drives a command onto the box
   for one sample; the box is hard at $k = 0$, so the command stays inside it.
-- **No recursive-feasibility guarantee.** 31 of 60 000 solves needed the slack. With bounded
+- **No recursive-feasibility guarantee.** 32 of 60 000 solves needed the slack. With bounded
   support or an interpolated initial state this can be proven ([§4](#4-feasibility)).
 - **Gaussian assumption.** The factor $\Phi^{-1}(1-\beta)$ is exact only for Gaussian $w$. For an
   unknown distribution the Cantelli factor gives the guarantee at 2.6× the back-off.

@@ -110,17 +110,17 @@ All figures are in `results/stage7b_obst_dcbf/`.
 | Metric | 7b, $\gamma = 0.2$ | 7a |
 |---|---|---|
 | failed OCP calls | 0 / 457 | 0 / 457 |
-| min gap at samples / between samples | 94.1 / 93.1 mm | 50.0 / 47.4 mm |
+| min gap at samples / between samples | 94.1 / 93.2 mm | 50.0 / 47.4 mm |
 | min gap per pillar P1 / P2 / P3 | 132 / 94 / 134 mm | 50 / 50 / 50 mm |
-| max pillar slack | $6 \cdot 10^{-6}$ m² | $5 \cdot 10^{-12}$ m² |
+| max pillar slack | $8 \cdot 10^{-6}$ m² | $4 \cdot 10^{-12}$ m² |
 | avoidance starts before the first crossing ($\lVert p - p_r \rVert > 1$ cm) | 0.90 s | 0.90 s |
 | node-0 row active (closed loop, condition $< 10^{-3}$ m²) | 14.7 % of samples | 3.3 % |
 | $\lVert p - p_r \rVert$ RMS / max | 217 / 449 mm | 176 / 351 mm |
 | max $\lvert\omega\rvert$ / samples at the bound (1.7 rad/s) | 1.73 rad/s / 4.1 % | 1.02 rad/s / 0 % |
 | largest one-sample change of a body rate | 1.33 rad/s | 0.71 rad/s |
 | max tilt | 26.8° | 26.4° |
-| thrust commands | $`[0.39,\, 5.30]`$ N | $`[2.07,\, 5.22]`$ N |
-| MPC time mean / p99 / max | 9.8 / 16.3 / 25.6 ms | 8.7 / 15.2 / 21.8 ms |
+| thrust commands | $`[0.43,\, 5.36]`$ N | $`[2.05,\, 5.20]`$ N |
+| MPC time mean / p99 / max | 10.8 / 19.7 / 21.1 ms | 7.9 / 17.2 / 25.9 ms |
 
 Wall-clock times vary between runs: one run of the same $\gamma = 0.2$ problem reported 28 ms mean
 and 117 ms max with an identical solution (same slack to the last digit), the repeat 9.8 ms.
@@ -180,24 +180,28 @@ the hardest part of the swerves (7a: 2.1 N), but never hit a limit.
 |---|---|---|---|---|---|---|---|
 | 1 (≙ 7a) | 50.0 | $4 \cdot 10^{-13}$ | 0.90 | 176 / 351 | 1.08 | 0 % | 26.7° |
 | 0.5 | 52.7 | $3 \cdot 10^{-13}$ | 0.95 | 181 / 367 | 1.24 | 0 % | 26.9° |
-| 0.2 | 94.1 | $6 \cdot 10^{-6}$ | 0.90 | 217 / 449 | 1.73 | 4.1 % | 26.8° |
-| 0.1 | 229.2 | $7 \cdot 10^{-13}$ | 1.50 | 346 / 741 | 1.72 | 5.0 % | 31.5° |
-| 0.05 | 500.3 | $8 \cdot 10^{-4}$ | 3.35 | 854 / 1734 | 1.96 | 19.4 % | 35.0° |
+| 0.2 | 94.1 | $8 \cdot 10^{-6}$ | 0.90 | 217 / 449 | 1.73 | 4.1 % | 26.8° |
+| 0.1 | 229.3 | $3 \cdot 10^{-13}$ | 1.50 | 346 / 741 | 1.72 | 5.0 % | 31.5° |
+| 0.05 | 474.0 | $2 \cdot 10^{-3}$ | 3.35 | 854 / 1736 | 2.08 | 21.0 % | 34.8° |
 
-All runs: 0 failed solves, MPC 10–14 ms per call on average. On the 13-state model (tag `stage7`)
+All runs: 0 failed solves, MPC 11–12 ms per call on average. With the rotor torque in model and
+plant, $\gamma \ge 0.1$ gives the same flight to the printed digits; only the hardest case,
+$\gamma = 0.05$, changes (before: 500 mm, max $\lvert\omega\rvert$ 1.96 rad/s, 19.4 % at the bound).
+Its peak rate now exceeds the 2 rad/s envelope of the Stage 4b certificate, which only matters
+with the MHE in the loop. On the 13-state model (tag `stage7`)
 the same sweep gave min gaps of 50 / 53 / 85 / 211 / 359 mm and 1.5 / 0 / 4.4 / 16.6 / 36 % of the
 samples at its 1.8 rad/s bound.
 
 ![gamma sweep](../results/stage7b_obst_dcbf/gamma_sweep.png)
 
 - **Farther — as designed; earlier only for small $\gamma$.** The smaller $\gamma$, the larger the
-  gap: 50 → 53 → 94 → 229 → 500 mm. The avoidance starts earlier only below $\gamma = 0.2$
+  gap: 50 → 53 → 94 → 229 → 474 mm. The avoidance starts earlier only below $\gamma = 0.2$
   (1.5 s at $\gamma = 0.1$, 3.4 s at $\gamma = 0.05$); down to $\gamma = 0.2$ the 1 s horizon still sets
   the start, because the activation distance $2 v T_s / \gamma \le 1$ m is not longer than the horizon.
 - **Not gentler on the motor model.** The 7a flight ($\gamma = 1$) is already gentle here: body
   rates up to 1.08 rad/s, never at the 1.7 rad/s bound. Every smaller $\gamma$ needs *more* rate,
   because the swerve gets wider: 1.24 rad/s at $\gamma = 0.5$, the bound in 4–5 % of the samples at
-  $\gamma = 0.2$ and 0.1, in 19 % at $\gamma = 0.05$, with tilts up to 35°. On the 13-state model,
+  $\gamma = 0.2$ and 0.1, in 21 % at $\gamma = 0.05$, with tilts up to 35°. On the 13-state model,
   where the 7a swerve itself was abrupt, $\gamma = 0.5$ was the softest setting; that effect is gone.
 - **Small $\gamma$ is conservative in this scene.** At $\gamma = 0.05$ the activation distance is
   4 m, the diameter of the helix: the condition binds for all three pillars most of the time, the

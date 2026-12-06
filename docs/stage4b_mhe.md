@@ -110,6 +110,18 @@ w \in \mathbb{R}^{23}, \qquad y = Cz = [p;\, q;\, \omega],
 ```
 
 with the thrust commands $u$ as known input. The rotor thrusts $f$ are states and not measured.
+
+**Rotor torque in the MHE model.** The body equations $f(x, f, d)$ include the torque of the
+rotors' angular momentum ([model](quadrotor_model.md#motor-dynamics)),
+$`\tau_{\text{rot}} = J_R [H q,\, -H p,\, \sum_i s_i \dot\Omega_i]`$. With the MPC's exact form
+($`\Omega_i = (f_i/k_f)^{1/2}`$, $`\dot\Omega_i`$ through the square root of the command), $A$ would
+depend on every thrust and on the command, nonlinearly, and the vertex argument below would
+fail. The MHE therefore uses the form linearized at hover,
+$`\Omega_i = \Omega_{\text{hover}} + k_h (f_i - f_{\text{hover}})`$,
+$`\dot\Omega_i = k_h (u_i - f_i) / \tau_m`$. Then $H$ is affine in $`c = \sum_i s_i f_i`$, the
+gyroscopic rows are bilinear in $(c, \omega)$, and the reaction row is linear in $(f, u)$ with a
+constant Jacobian. The EKF of Stage 4a keeps the exact form; it needs no certificate.
+
 The structure of $A = \partial f / \partial z$ decides what has to be covered. The script asserts
 each property before solving:
 
@@ -118,7 +130,7 @@ each property before solving:
 | $p$, $v$, $d$, $u$, $w$ | no | unbounded |
 | $q$ | yes: affinely, except through the thrust direction $r(q) = R(q)e_3$ (see below) | ball $\Vert q\Vert \le r_{\max} = 1.02$ (the unit sphere is not convex; the ball is its convex hull, with margin for norm drift of the estimate) |
 | $\omega$ | yes, affinely | box $\lvert\omega_i\rvert \le \omega_{\max} = 2$ rad/s |
-| $f$ | only through $T_{\text{total}} = \sum f_i$, affinely | $f_i \in [f_{\min}, f_{\max}]$, so $`T_{\text{total}} \in [4 f_{\min},\, 4 f_{\max}] = [0.29,\, 29.4]`$ N |
+| $f$ | only through $T_{\text{total}} = \sum f_i$ and $`c = \sum_i s_i f_i`$, affinely | $f_i \in [f_{\min}, f_{\max}]$, which maps to a rhombus in $(T_{\text{total}}, c)$ with the 4 vertices all $f_{\min}$, all $f_{\max}$, and the two splits $f_{\max}$ on one spin direction, $f_{\min}$ on the other |
 
 ### 3.2 Finite reduction and cutting-plane solve
 
@@ -146,8 +158,10 @@ hull of the lifted sphere, and the LMI imposed at attitudes on the sphere covers
 
 Evaluating $A$ at a sphere quaternion already gives the correct $r(q)$, so the algorithm is the
 same as before: the LMI holds on the convex hull of the points where it is imposed, and only the 8
-vertices of the $\omega$ box and the 2 endpoints of $T_{\text{total}}$ are needed, combined with a set
-of attitude points on $`\|q\| = r_{\max}`$. Only the attitude needs real gridding.
+vertices of the $\omega$ box and the 4 vertices of the thrust rhombus are needed (32 combinations;
+$A$ is affine in $(T_{\text{total}}, c)$ for fixed $\omega$ and affine in $\omega$ for fixed thrusts,
+so its products are covered by the vertex combinations), combined with a set of attitude points
+on $`\|q\| = r_{\max}`$. Only the attitude needs real gridding.
 
 1. **Attitude pool.** A $20^3$ hyperspherical grid on the unit sphere (both hemispheres, since
    $A(q) \ne A(-q)$ and the hull must contain the interior), scaled to $r_{\max}$.
@@ -180,16 +194,17 @@ needs no new SDP solve. If the LMI is infeasible for a chosen $\lambda$, the opt
 decay ($\lambda \to 1$, longer $T_{\min}$) or a smaller envelope.
 
 **Result on the 23-state model.** The LMI is feasible at $\lambda = 0.5$ per second, the same decay
-as on the 13-state model. The cutting plane converges in 10 iterations with 79 active attitudes
-(13-state: 80); the pool check, the sphere spot check and the interior spot check all give a
-largest LMI eigenvalue $\le -7.7 \cdot 10^{-6}$. $P$ has eigenvalues in $[0.01,\, 3.76]$. The new thrust
-channels get process-noise supply rates (their entries of $Q$) of about $0.057$, which is how strongly the MHE
-penalizes deviations from the lag model.
+as on the 13-state model. With the rotor torque (linearized at hover) the cutting plane converges in
+7 iterations with 56 active attitudes (without it: 10 and 79; 13-state: 80); the pool check, the
+sphere spot check and the interior spot check all give a largest LMI eigenvalue
+$\le -9.6 \cdot 10^{-6}$. $P$ has eigenvalues in $[0.01,\, 3.74]$. The thrust channels get
+process-noise supply rates (their entries of $Q$) of about $0.057$, which is how strongly the MHE
+penalizes deviations from the lag model; the rotor torque left them unchanged.
 
-**Cost.** One solve takes about 40 min (MOSEK). The SDP grows with the active set, from 20 s with
-8 active attitudes to $\approx 5$ min with 72, each attitude contributing 16 blocks of size
-$46 \times 46$; the eigenvalue check of the full pool ($`13\,758`$ attitudes) adds about 45 s per
-iteration. The papers demonstrate the scheme on small examples; at this size the vertex reduction,
+**Cost.** One solve takes about 50 min (MOSEK). The SDP grows with the active set, from 1 min with
+8 active attitudes to $\approx 9$ min with 56, each attitude contributing 32 blocks of size
+$46 \times 46$ (8 $\omega$ vertices × 4 thrust vertices; 16 before the rotor torque); the
+eigenvalue check of the full pool ($`13\,758`$ attitudes) adds about 2 min per iteration. The papers demonstrate the scheme on small examples; at this size the vertex reduction,
 the cutting plane and the decoupling of the certificate from the online MHE are what make it
 practical. If it ever became too slow, the next levers would be the yaw symmetry of the dynamics
 (a yaw-invariant $P$ would leave only tilt to be gridded) and a smaller certified attitude range.
@@ -303,8 +318,8 @@ per-axis mean absolute error, as printed by `simulate_compare.py`.
 ![Velocity estimate vs truth](../results/stage4b_mhe/velocity_estimation.png)
 
 In steady state the velocity estimate is smooth and close to the truth (error
-$11$ mm/s). During the maneuver it is visibly biased: $\hat v_x$ is too small ($2.52$ vs.
-$2.64$ m/s at the peak), $\hat v_y$ and $\hat v_z$ too large ($1.24$ vs. $1.10$ m/s, $4.9$ vs. $4.0$ m/s).
+$11$ mm/s). During the maneuver it is visibly biased: $\hat v_x$ is too small ($2.51$ vs.
+$2.63$ m/s at the peak), $\hat v_y$ and $\hat v_z$ too large ($1.24$ vs. $1.10$ m/s, $4.9$ vs. $4.05$ m/s).
 Each sign matches the disturbance estimate at that time, which has not converged yet: with
 $\hat d_f$ still near zero, the model underestimates the push in $+x$ and the pull in $-y$, and the
 extra weight in $-z$, so it predicts too little $v_x$ and too much $v_y$ and $v_z$. The velocity error
@@ -315,7 +330,7 @@ is a consequence of the disturbance error, not an independent one.
 ![Disturbance estimate](../results/stage4b_mhe/disturbance.png)
 
 Starting from $\hat d = 0$, the force estimates approach the true values smoothly over about
-$2$ s: the error norm stays below $0.1$ N from $t = 1.65$ s and below $0.05$ N from $t = 2.5$ s.
+$2$ s: the error norm stays below $0.1$ N from $t = 2.05$ s and below $0.05$ N from $t = 2.8$ s.
 In steady state they are unbiased (mean error $\le 0.005$ N) with a standard deviation of about
 $0.005$ N per axis, roughly $20\times$ less than the EKF. Torque estimates stay within
 $\pm 2 \cdot 10^{-3}$ N·m after $t = 2$ s.
@@ -325,14 +340,14 @@ $\pm 2 \cdot 10^{-3}$ N·m after $t = 2$ s.
 ![Thrust estimate vs truth](../results/stage4b_mhe/thrust_estimation.png)
 
 The rotor thrusts are not measured, and the MHE estimates them better than the EKF: in steady
-state the mean absolute error is $0.0004\text{–}0.0011$ N per motor ($`15\text{–}40\times`$ less than the
+state the mean absolute error is $0.0005\text{–}0.0009$ N per motor ($`10\text{–}15\times`$ less than the
 EKF), and the largest error in the take-off is $0.5$ N ($0.9$ N for the EKF). The window helps where
 the one-step EKF struggles: when the rotors spin down faster than the model's lag, the whole
 3 s of measured motion constrains $\hat f$, and $w_f$ absorbs the mismatch.
 
 The lag asymmetry that biased the EKF's $\hat d_{fz}$ ([Stage 4a, §5.2](stage4a_ekf.md#52-disturbance-estimation)) is
-almost absent here: over $t = 5\text{–}10$ s the commands sum to $12.769$ N, the rotors to $12.767$ N,
-and $\hat f$ to $12.769$ N. The MHE's commands fluctuate much less ([§6.4](#64-states-and-inputs)), so the
+almost absent here: over $t = 5\text{–}10$ s the commands sum to $12.768$ N, the rotors to $12.767$ N,
+and $\hat f$ to $12.768$ N. The MHE's commands fluctuate much less ([§6.4](#64-states-and-inputs)), so the
 rotors hardly spin up and down, and the MHE has no asymmetry to absorb.
 
 ### 6.4 States and inputs
@@ -341,13 +356,13 @@ rotors hardly spin up and down, and the MHE has no asymmetry to absorb.
 
 Position settles within $2$ cm after $3.65$ s, with an $x$ overshoot of $9$ cm, and then holds the
 reference with an error of $6.7$ mm and no bias (below $3$ mm per axis). Roll and pitch settle
-at $-1.33°$ and $-2.24°$, the analytical equilibrium, with a standard deviation of only $0.35°$.
-The maximum true body rate is $1.95$ rad/s, inside the certified $2$ rad/s.
+at $-1.34°$ and $-2.24°$, the analytical equilibrium, with a standard deviation of only $0.35°$.
+The maximum true body rate is $1.97$ rad/s, inside the certified $2$ rad/s.
 
 ![Thrust commands and rotor thrust](../results/stage4b_mhe/inputs.png)
 
 Thrusts settle at the equilibrium ($12.77$ N total). The commands fluctuate with a standard
-deviation of $0.11$ N per motor ($0.20$ N in total), the rotor thrust with $0.075$ N per motor
+deviation of $0.10$ N per motor ($0.20$ N in total), the rotor thrust with $0.061$ N per motor
 ($0.14$ N in total), about $5\times$ less than with the EKF.
 
 <p align="center">
@@ -358,12 +373,12 @@ deviation of $0.11$ N per motor ($0.20$ N in total), the rotor thrust with $0.07
 
 ![Computation time](../results/stage4b_mhe/solve_time.png)
 
-One MHE solve takes $18.4$ ms on average ($27.6$ ms at the 99th percentile, $36.2$ ms maximum),
-the same during the large maneuvers as afterwards. MHE plus MPC stays below $39$ ms in every
-step, inside the $50$ ms sample time. The MPC itself takes $2.3$ ms. All SQP_RTI calls
-succeeded. Compared with the 13-state MHE ($13.8$ ms), the larger state (23 instead of 19) and
-the two integrator steps per sample cost about a third more time; Gauss-Newton keeps it
-there ([§4.1](#41-acados-formulation)).
+One MHE solve takes $14.8$ ms on average ($24.7$ ms at the 99th percentile, $27.3$ ms maximum),
+the same during the large maneuvers as afterwards. MHE plus MPC stays inside the $50$ ms sample
+time in every step. The MPC itself takes $2.0$ ms. All SQP_RTI calls succeeded. Compared with
+the 13-state MHE ($13.8$ ms), the larger state (23 instead of 19) and the two integrator steps per
+sample cost little; Gauss-Newton keeps it there ([§4.1](#41-acados-formulation)). (A run while
+other jobs shared the CPU gave $17$ / $48$ / $66$ ms, three steps over the budget.)
 
 ## 7. EKF vs MHE
 
@@ -371,22 +386,22 @@ there ([§4.1](#41-acados-formulation)).
 
 | Steady state ($t = 5\text{–}10$ s) | EKF | MHE | Ratio |
 |---|---|---|---|
-| position error $\Vert \Delta p\Vert$ | $10.4$ mm | $6.7$ mm | $1.6\times$ |
-| velocity estimation error $\Vert \Delta \hat v\Vert$ | $50.5$ mm/s | $11.0$ mm/s | $4.6\times$ |
-| force-disturbance error $\Vert \Delta \hat d_f\Vert$ | $0.148$ N | $0.0083$ N | $18\times$ |
-| thrust estimation error per motor | $0.014\text{–}0.020$ N | $0.0004\text{–}0.0011$ N | $15\text{–}40\times$ |
+| position error $\Vert \Delta p\Vert$ | $10.3$ mm | $6.7$ mm | $1.5\times$ |
+| velocity estimation error $\Vert \Delta \hat v\Vert$ | $50.3$ mm/s | $11.0$ mm/s | $4.6\times$ |
+| force-disturbance error $\Vert \Delta \hat d_f\Vert$ | $0.144$ N | $0.0082$ N | $18\times$ |
+| thrust estimation error per motor | $0.007\text{–}0.012$ N | $0.0005\text{–}0.0009$ N | $10\text{–}15\times$ |
 | roll / pitch standard deviation | $1.4°$ / $1.8°$ | $0.34°$ / $0.35°$ | $4\text{–}5\times$ |
 | total rotor thrust standard deviation | $0.68$ N | $0.14$ N | $5\times$ |
 
 | Transient and cost | EKF | MHE |
 |---|---|---|
 | $\hat d_f$ mean converged | $\approx 1$ s | $\approx 2$ s |
-| $\Vert \hat d_f - d_f\Vert < 0.1$ N from | not reached (noise band $\approx 0.1\text{–}0.3$ N) | $1.65$ s |
+| $\Vert \hat d_f - d_f\Vert < 0.1$ N from | not reached (noise band $\approx 0.1\text{–}0.3$ N) | $2.05$ s |
 | $\Vert p - p_{\text{ref}}\Vert < 5$ cm / $< 2$ cm from | $1.95$ s / $9.5$ s | $2.8$ s / $3.65$ s |
-| $p_x$ overshoot | $19$ cm | $9$ cm |
+| $p_x$ overshoot | $18$ cm | $9$ cm |
 | largest thrust estimation error (take-off) | $0.9$ N | $0.5$ N |
-| max true body rate | $1.98$ rad/s | $1.95$ rad/s |
-| estimator time, mean / p99 | $0.5$ / $0.8$ ms | $18.4$ / $27.6$ ms |
+| max true body rate | $1.97$ rad/s | $1.97$ rad/s |
+| estimator time, mean / p99 | $0.6$ / $1.0$ ms | $14.8$ / $24.7$ ms |
 
 The EKF's position error crosses 2 cm repeatedly in steady state, which is why it stays above
 that threshold until $9.5$ s; its typical steady-state error is $10$ mm.
@@ -430,7 +445,7 @@ model are not tested yet.
   a polytope inside the (lifted) ball $`\|q\| \le 1.02`$. The random spot checks guard the gap but
   are not a proof.
 - **Envelope.** The guarantee assumes the true and estimated trajectories stay in the certified
-  set. The body rates are logged and stay inside ($1.95 \le 2$ rad/s), but only after tightening
+  set. The body rates are logged and stay inside ($1.97 \le 2$ rad/s), but only after tightening
   the MPC's soft rate box from $0.9$ to $0.85\,\omega_{\max}$: the thrust lag makes the rate overshoot
   a soft box further. The margin is small, and a soft box is no guarantee. $`\|q\|`$ of the
   estimate is not logged yet.
@@ -442,10 +457,10 @@ model are not tested yet.
   $T > \ln 4 / \kappa = 2$ s. The resulting estimator is robustly stable by construction on the
   certified envelope, with the caveats of [§8](#8-limitations-and-open-points).
 - **It is the more accurate estimator on this scenario.** Once converged it estimates velocity
-  about $5\times$, the disturbance about $20\times$ and the unmeasured rotor thrusts $15\text{–}40\times$
+  about $5\times$, the disturbance about $20\times$ and the unmeasured rotor thrusts $10\text{–}15\times$
   better than the EKF, which shows up as calmer attitude and thrust and a smaller position error.
-- **The price is a slower start and $35\times$ the computation.** $\hat d$ needs about 2 s instead of
-  1 s, and a solve takes $18$ ms instead of $0.5$ ms, still well inside the $50$ ms budget.
+- **The price is a slower start and $25\times$ the computation.** $\hat d$ needs about 2 s instead of
+  1 s, and a solve takes $15$ ms instead of $0.6$ ms, still well inside the $50$ ms budget.
 - **The motor model needed three practical fixes the theory does not mention.** A lifted
   vertex argument for the certificate (the thrust states make $A$ quadratic in $q$), a
   Gauss-Newton Hessian for the online solve (the exact one is indefinite), and a tighter

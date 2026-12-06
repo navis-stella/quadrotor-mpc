@@ -120,16 +120,72 @@ The rotor speeds are measured (ESC rpm telemetry) and passed to the MPC as $f = 
 (`rotor_to_thrust_state`). The input bounds sit on the command; the thrust states need none,
 since the lag keeps $f$ between its start value and the command.
 
-**Linearization at hover** (`get_thrust_lag_hover_linearization`) — the old input matrix now
-couples the thrust states into the body; the command reaches the body only through the lag:
+**Rotor angular momentum** (`rotor_torque`, `J_ROTOR`) — each rotor (motor rotor and prop) is a
+wheel of spin inertia $J_R$ about the body $z$ axis. Its drag torque on the body has the sign
+$`s_i`$ of the mixer row, $s = [-1, 1, -1, 1]$, so the rotor spins the other way and carries the
+angular momentum $`-J_R s_i \Omega_i e_z`$. With the rotors counted as part of the body
+(Euler's equation of a gyrostat, Hughes, *Spacecraft Attitude Dynamics*):
 
 ```math
-A = \begin{bmatrix} A_{\text{rb}} & B_{\text{rb}} \\ 0 & -\tfrac{1}{\tau_m} I_4 \end{bmatrix},
+I \dot{\omega} = \tau - \omega \times (I \omega) - \omega \times h_{\text{rot}} - \dot h_{\text{rot}},
 \qquad
-B = \begin{bmatrix} 0 \\ \tfrac{1}{\tau_m} I_4 \end{bmatrix},
+h_{\text{rot}} = -J_R \Big(\sum_i s_i \Omega_i\Big) e_z ,
 ```
 
-with $(A_{\text{rb}}, B_{\text{rb}})$ the 13-state hover linearization (`get_hover_linearization`).
+which adds to the drag and differential-thrust torques
+
+```math
+\tau_{\text{rot}} = J_R \begin{bmatrix} H q \\ -H p \\ \sum_i s_i \dot\Omega_i \end{bmatrix},
+\qquad
+H = \sum_i s_i \Omega_i .
+```
+
+The $z$ row is the reaction of the motors accelerating their rotors. It is not small: at hover
+$`\partial \dot\Omega_i / \partial f_{\text{cmd},i} \approx 5100`$ rad/s² per N, so one newton of
+differential command gives $J_R \cdot 5100 / I_{zz} \approx 2.3$ rad/s² of yaw acceleration at once,
+against $c_\tau / I_{zz} = 0.18$ rad/s² from the drag torque after the lag. The $x$, $y$ rows are the
+gyroscopic torque of an unbalanced rotor set; they vanish at hover ($H = 0$).
+Without the term, Stage 1 on the Simscape plant (which has it) falls into a yaw limit cycle of
+period $2T_s$ with the rotor pairs switching between $f_{\min}$ and $f_{\max}$.
+
+The plant uses its own $\Omega$, $\dot\Omega$. The MPC model writes both in its states and
+inputs with the plant's speed loop:
+
+```math
+\Omega_i = \sqrt{f_i / k_f},
+\qquad
+\dot\Omega_i = \frac{\sqrt{f_{\text{cmd},i} / k_f} - \Omega_i}{\tau_m},
+```
+
+so the yaw row depends on the command directly. The EKF's augmented model
+([Stage 4](#disturbance-model-stages-34)) uses the same exact form. The MHE model uses the form
+linearized at hover,
+
+```math
+\Omega_i \approx \Omega_{\text{hover}} + k_h (f_i - f_{\text{hover}}),
+\qquad
+\dot\Omega_i \approx \frac{k_h (f_{\text{cmd},i} - f_i)}{\tau_m},
+\qquad
+k_h = \frac{1}{2\sqrt{k_f f_{\text{hover}}}} ,
+```
+
+because its detectability certificate needs the Jacobian $A$ to depend on the thrusts only
+through $\sum_i f_i$ and $\sum_i s_i f_i$ and not on the command (docs/stage4b_mhe.md).
+
+**Linearization at hover** (`get_thrust_lag_hover_linearization`) — the old input matrix now
+couples the thrust states into the body; the command reaches the body through the lag and,
+in the yaw row, directly through the motors' reaction:
+
+```math
+A = \begin{bmatrix} A_{\text{rb}} & B_{\text{rb}} - b_r e_r s^{\mathsf T} \\ 0 & -\tfrac{1}{\tau_m} I_4 \end{bmatrix},
+\qquad
+B = \begin{bmatrix} b_r e_r s^{\mathsf T} \\ \tfrac{1}{\tau_m} I_4 \end{bmatrix},
+\qquad
+b_r = \frac{J_R}{2 \tau_m I_{zz} \sqrt{k_f f_{\text{hover}}}} ,
+```
+
+with $(A_{\text{rb}}, B_{\text{rb}})$ the 13-state hover linearization (`get_hover_linearization`)
+and $e_r$ the unit vector of the $\dot r$ row.
 
 | Parameter | Value |
 |---|---|
@@ -138,6 +194,7 @@ with $(A_{\text{rb}}, B_{\text{rb}})$ the 13-state hover linearization (`get_hov
 | $k_f$ (`K_F`) | $f_{\max} / \Omega_{\max}^2 = 4.35 \cdot 10^{-6}$ N·s² (full throttle gives exactly $f_{\max}$) |
 | $k_q$ (`K_Q`) | $c_\tau k_f$ |
 | $f_{\min}$ (`F_MIN`) | $k_f \Omega_{\min}^2 \approx 0.074$ N = $f_{\max}/100$ |
+| $J_R$ (`J_ROTOR`) | $9.146 \cdot 10^{-6}$ kg·m², rotor + prop spin inertia (as in the Simscape plant) |
 
 Since $\tau_m$ is shorter than the MPC sample time ($T_s = 50$ ms), the OCPs integrate with two
 RK4 steps per shooting interval; one step would leave $0.27$ of a thrust step after one sample

@@ -387,7 +387,7 @@ def plot_terminal_constraint(X_N:       np.ndarray,
     ax.semilogy(t, V_N, 'b', linewidth=1.2,
                 label=r'$V_N = \Delta x_N^\top P \, \Delta x_N$')
     ax.axhline(alpha, color='r', linestyle='--', linewidth=1.5,
-               label=rf'$\alpha = {alpha:.4f}$')
+               label=rf'$\alpha = {alpha:.2e}$')
     ax.set_ylabel(r'$V_N$  (log scale)')
     ax.set_xlabel('t [s]')
     ax.legend(fontsize=9)

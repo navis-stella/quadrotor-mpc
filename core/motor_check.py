@@ -5,8 +5,10 @@ Checks the motor-dynamics models of quadrotor_model before any stage
 uses them:
 
     1. Hover is an equilibrium of the MPC model [x; f] and of the plant [x; Ω].
-    2. Linearization structure: A = [A_body B_body; 0 −I/τ], B = [0; I/τ],
-       with (A_body, B_body) exactly the old 13-state hover linearization.
+    2. Linearization structure: A = [A_body  B_body − b_r e_r sᵀ; 0  −I/τ],
+       B = [b_r e_r sᵀ; I/τ], with (A_body, B_body) exactly the old 13-state
+       hover linearization and b_r = J_R / (2 τ Izz √(k_f f_hover)) the rotor
+       reaction in the yaw-rate row e_r (docs/quadrotor_model.md).
     3. Thrust step responses (all four motors, so the attitude stays level):
        small step → plant and lag model agree, f reaches 63 % at t ≈ τ_m;
        full throttle / cut to idle → the plant saturates at F_MAX / F_MIN and
@@ -24,7 +26,7 @@ from core.quadrotor_model import (
     thrust_lag_hover_point, rotor_plant_hover_state, get_thrust_lag_hover_linearization,
     get_hover_linearization, thrust_from_rotor, quat_normalize,
     TAU_MOTOR, F_MIN, F_MAX, K_F, OMEGA_ROTOR_MIN, OMEGA_ROTOR_MAX,
-    OMEGA_ROTOR_HOVER, f_hover, NX, NXM, NU, ND,
+    OMEGA_ROTOR_HOVER, f_hover, NX, NXM, NU, ND, J_ROTOR, SPIN, Izz,
 )
 from core.plot_utils import plot_motor_steps
 
@@ -65,19 +67,23 @@ def check_linearization() -> bool:
     A, B = get_thrust_lag_hover_linearization()
     A_b, B_b = get_hover_linearization()
     I = np.eye(NU)
+    b_r = J_ROTOR / (2 * TAU_MOTOR * Izz * np.sqrt(K_F * f_hover))
+    R = np.zeros((NX, NU))
+    R[12] = b_r * SPIN                                  # yaw-rate row: the motors' reaction
     errs = {
-        'A[x, x] = A_body':     np.abs(A[:NX, :NX] - A_b).max(),
-        'A[x, f] = B_body':     np.abs(A[:NX, NX:] - B_b).max(),
-        'A[f, x] = 0':          np.abs(A[NX:, :NX]).max(),
-        'A[f, f] = −I/τ':       np.abs(A[NX:, NX:] + I / TAU_MOTOR).max(),
-        'B[x]    = 0':          np.abs(B[:NX]).max(),
-        'B[f]    = I/τ':        np.abs(B[NX:] - I / TAU_MOTOR).max(),
+        'A[x, x] = A_body':              np.abs(A[:NX, :NX] - A_b).max(),
+        'A[x, f] = B_body − b_r e_r sᵀ': np.abs(A[:NX, NX:] - (B_b - R)).max(),
+        'A[f, x] = 0':                   np.abs(A[NX:, :NX]).max(),
+        'A[f, f] = −I/τ':                np.abs(A[NX:, NX:] + I / TAU_MOTOR).max(),
+        'B[x]    = b_r e_r sᵀ':          np.abs(B[:NX] - R).max(),
+        'B[f]    = I/τ':                 np.abs(B[NX:] - I / TAU_MOTOR).max(),
     }
-    ok = max(errs.values()) < 1e-12
+    ok = max(errs.values()) < 1e-9
     print('─── 2. Linearization at hover ─────────────────────')
     for k, v in errs.items():
-        print(f'  {k:<20s} max err = {v:.1e}')
-    print(f'  {_ok(ok)} input reaches the body only through the lag')
+        print(f'  {k:<31s} max err = {v:.1e}')
+    print(f'  b_r = {b_r:.3f} rad/s² per N  (drag torque after the lag: {abs(B_b[12, 0]):.3f})')
+    print(f'  {_ok(ok)} input reaches the body through the lag, the yaw rate also through the rotor reaction')
     return ok
 
 

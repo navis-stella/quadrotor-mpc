@@ -140,8 +140,9 @@ model (RK4, 2 ms) and compares the result with $x_r(t)$:
 
 The control case shows that the test is sensitive to $d$. Along the helix the reference stays well
 inside the envelope: $`\lvert\omega_r\rvert \le (0.54,\, 0.48,\, 0.10)`$ rad/s and
-$`u_r \in [2.16,\, 3.00]`$ N against $`[f_{\min},\, f_{\max}] = [0.07,\, 7.36]`$ N. This self-test checks the rigid-body
-part; the thrust-command extension is checked by the nominal closed loop ([§6.1](#61-verification-nominal-plant-full-state)).
+$`u_r \in [2.16,\, 3.00]`$ N against $`[f_{\min},\, f_{\max}] = [0.07,\, 7.36]`$ N. These checks cover the rigid-body
+part; the motor extension (steps 6 and 7) has its own open-loop check below and is also checked by the
+nominal closed loop ([§6.1](#61-verification-nominal-plant-full-state)).
 
 **6. Thrust commands (motor model).** The rotor thrusts are states of the MPC model and lag the
 command, $\dot f = (f_{\text{cmd}} - f)/\tau_m$. To make the rotors produce $f_r(t) = u_r(t)$, the
@@ -156,6 +157,29 @@ $\dot f_r$ needs one derivative beyond snap (through $\dot\alpha$), which the ge
 provide. `motor_horizon` takes it as a central difference of the analytic map with step
 $10^{-4}$ s; the truncation error is $O(10^{-8})$. With it, the reference is an exact trajectory of
 the thrust-lag model too.
+
+**7. Rotor torque (motor model).** The MPC model contains the torque of the rotors' angular
+momentum ([model](quadrotor_model.md#motor-dynamics)), $`\tau_{\text{rot}} = J_R [H q,\, -H p,\, \sum_i s_i \dot\Omega_i]`$.
+The thrusts must produce the flatness wrench *minus* it. The roll and pitch rows are algebraic
+in $f$ (the gyroscopic part, solved by a fixed-point iteration that contracts by about $10^{-3}$
+per step). The yaw row is not: with $`c = \sum_i s_i f_i`$ the yaw differential,
+
+```math
+c_\tau\, c + J_R \sum_i s_i \dot\Omega_i(f, \dot f) = \tau_{z,r}(t),
+\qquad
+\dot\Omega_i = \frac{\sqrt{(f_i + \tau_m \dot f_i)/k_f} - \sqrt{f_i / k_f}}{\tau_m},
+```
+
+which near hover reads $`c_\tau c + J_R k_h \dot c \approx \tau_{z,r}`$: a stable first-order ODE with
+time constant $J_R k_h / c_\tau \approx 0.39$ s. With rotor inertia the yaw differential is no longer
+fixed by the flat outputs; it is an internal state of the reference. `motor_horizon` replaces the
+yaw row of the mixer by $`\sum_i s_i f_i = c`$, solves the row above for $\dot c$ (Newton, monotone),
+and integrates $c$ with RK4 over the horizon. `MotorReference` carries $c$ along the timeline:
+the nodes a horizon shares with the previous one keep their $c$, and only the new interval is
+integrated, so all horizons are pieces of one reference trajectory (3.8 ms per call for
+$N = 20$). Along the helix the rotor torque changes $f_r$ by up to 0.34 N, and the self-test flies
+$f_{\text{cmd},r}$ open loop through the full MPC model, rotor torque included: position error
+$`1.9 \cdot 10^{-5}`$ m, thrust error $`1.4 \cdot 10^{-5}`$ N over the whole helix.
 
 **Role in the loop.** The flatness map is a **reference generator**, not feedback: it reads the
 clock $t$ (and $\hat d$), never the measured state. It runs at every MPC call over the $N+1$
@@ -286,7 +310,9 @@ by `summarize()`; "cruise" means $t \ge 8$ s, 2 s after the end of the spiral-ou
 
 With an exact, model-consistent reference and the exact state, the optimum of the OCP *is* the
 reference trajectory, and the closed loop reproduces it. This also checks the thrust-command
-extension $f_{\text{cmd},r} = f_r + \tau_m \dot f_r$ of the flatness map.
+extension $f_{\text{cmd},r} = f_r + \tau_m \dot f_r$ of the flatness map and the rotor-torque
+correction of step 7, which `MotorReference` carries along the timeline (the plant has the rotor
+torque too).
 
 ### 6.2 Tracking with noisy measurements and the MHE
 
@@ -294,16 +320,16 @@ extension $f_{\text{cmd},r} = f_r + \tau_m \dot f_r$ of the flatness map.
 
 | Metric | Whole run | Cruise ($t \ge 8$ s) |
 |---|---|---|
-| $\lVert p - p_r \rVert$ RMS / max | 9.9 / 20.4 mm | 10.2 / 20.1 mm |
+| $\lVert p - p_r \rVert$ RMS / max | 9.9 / 20.3 mm | 10.2 / 20.1 mm |
 | attitude error RMS | | 0.61° |
 | $\lvert \hat d_f - d_f \rvert$, mean per axis | | 4–5 mN |
-| $\lvert \hat f - f \rvert$, mean (thrust not measured) | | 0.5 mN |
+| $\lvert \hat f - f \rvert$, mean (thrust not measured) | | 0.4 mN |
 | max $\lvert\omega\rvert$ | 0.60 rad/s | |
 | failed OCP calls | 0 / 457 | |
 
 The numbers are within a few percent of the 13-state version (9.8 / 20.3 mm, 0.65°): the motor
 dynamics cost nothing in tracking accuracy here. The MHE estimates the unmeasured rotor thrusts to
-0.5 mN on average, far below the command noise.
+0.4 mN on average, far below the command noise.
 
 - The position error settles at about 1 cm, the order of the position-measurement noise
   ($\sigma_p = 1$ cm). It does not grow along the helix: the error comes from the state estimate,
@@ -345,7 +371,7 @@ Thin steps are the commands, thick lines the rotor thrust $k_f \Omega^2$, dashed
 The total thrust follows the flatness feedforward $T_r$: up to about 11 N while the hop
 accelerates upward, down to about 8.2 N while it brakes, then slightly above $mg$ in cruise (the
 centripetal force needs $`m\, (g^2 + (R\omega^2)^2)^{1/2} \approx 10.0`$ N). The commands stay in
-$`[1.87,\, 3.20]`$ N, far from both limits; the feedback adds noise of a few tenths of a newton
+$`[1.87,\, 2.95]`$ N, far from both limits; the feedback adds noise of a few tenths of a newton
 around the feedforward, which the speed loop smooths in the rotor thrust.
 
 ### 6.6 Computation time
@@ -354,15 +380,16 @@ around the feedforward, which the speed loop smooths in the rotor thrust.
 
 | | mean | p99 | max |
 |---|---|---|---|
-| MPC (flatness map + solve) | 6.2 ms | 8.9 ms | 13.0 ms |
-| MHE | 14.4 ms | 18.6 ms | 20.9 ms |
+| MPC (motor reference + solve) | 7.3 ms | 11.3 ms | 17.3 ms |
+| MHE | 14.9 ms | 22.8 ms | 81.0 ms |
 
-Estimator and MPC run one after the other in the same 50 ms sample, about 21 ms together on
-average, and no step exceeded the budget in this run. The flatness map now runs three times per
-call (for the central difference of $\dot f_r$), which roughly doubles the MPC time compared with
-the 13-state version (3.4 ms). Maxima vary from run to run: two earlier runs had a single MHE call
-at 77 and 87 ms. They are wall-clock times on WSL and not reproducible; the typical calls stay
-far within the budget.
+Estimator and MPC run one after the other in the same 50 ms sample, about 22 ms together on
+average. The motor reference evaluates the flatness map at three time offsets per node (for the
+central difference of $\dot f_r$) and integrates one new interval of the yaw-differential ODE per
+call (step 7), which roughly doubles the MPC time compared with the 13-state version (3.4 ms).
+One MHE call, at $t = 17.85$ s, took 81 ms and put that step over the budget, in two runs at the
+same sample; earlier runs (before the rotor torque) had a single MHE call at 77 and 87 ms. They
+are wall-clock times on WSL; the typical calls stay far within the budget.
 
 ## 7. Observations and limitations
 

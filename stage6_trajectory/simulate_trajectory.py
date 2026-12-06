@@ -55,7 +55,7 @@ from core.quadrotor_model                      import (create_rotor_plant, rotor
                                                        quat_normalize, project_thrust_lag_measurement,
                                                        OMEGA_MAX, F_MIN, F_MAX, NX, NXM, NU, ND, NY)
 from stage6_trajectory.reference_generate      import HelixReference
-from stage6_trajectory.reference_flatness      import motor_horizon
+from stage6_trajectory.reference_flatness      import MotorReference
 import stage6_trajectory.ocp_config_trajectory as traj
 from stage4_estimation.closed_loop             import OMEGA_MPC_MOTOR
 from stage1_basic.simulate_basic               import N_SUB
@@ -105,7 +105,8 @@ def simulate(nominal: bool = False, sensor_seed: int = 42) -> dict:
     solve (status ∉ {0, 2}) is counted; its first command is still applied,
     clipped to the motor limits (u_r if not finite).
     """
-    X_r0, U_r0 = motor_horizon(REF, 0.0, N, TS)
+    mref = MotorReference(REF)                      # carries the yaw-differential state c
+    X_r0, U_r0 = mref(0.0, N, TS)
     x0 = X_r0[0]                                    # at rest at the origin, rotors at hover
     x_plant = thrust_to_rotor_state(x0)             # plant state [x; Ω]
     print('Compiling acados NMPC solver (trajectory tracking, motor model)...')
@@ -152,7 +153,7 @@ def simulate(nominal: bool = False, sensor_seed: int = 42) -> dict:
 
         # 2. Reference over the horizon (flatness under d̂) + NMPC
         t0 = time.perf_counter()
-        Xr_h, Ur_h = motor_horizon(REF, t, N, TS, d_hat)
+        Xr_h, Ur_h = mref(t, N, TS, d_hat)
         if k > 0:
             traj.shift_warm_start(solver, Xr_h, Ur_h, N)
         traj.set_trajectory(solver, Xr_h, Ur_h, d_hat, N)

@@ -91,3 +91,9 @@ SENS_DELAY = 0;      % [samples] measurement latency (dead-time practice)
 SENS_Y0 = [0 0 0  1 0 0 0  0 0 0];   % y output during the first SENS_DELAY samples
 MARKER_POS = [0 0 0];   % [m] mocap marker frame in the hub frame
 IMU_POS    = [0 0 0];   % [m] IMU frame in the hub frame
+
+% ---- input source (Variant Source u_src) ---------------------------------
+% 0: u_in (From Workspace u_ts, e.g. compare_plant)
+% 1: cosim_io (CosimIO.m, TCP link to the Python controller); cosim_run.m sets
+%    COSIM = 1 in the model workspace after loading, with COSIM_TS / COSIM_PORT
+COSIM = 0;

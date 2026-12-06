@@ -55,7 +55,7 @@ RESULTS_DIR = os.path.join('results', 'stage8_tube')
 # ─────────────────────────────────────────────────────────────────
 # Scenario
 # ─────────────────────────────────────────────────────────────────
-N       = 80                                # 4 s horizon — slow nominal (tilt ≤ 1.6°; 60 is infeasible)
+N       = 100                               # 5 s horizon — slow nominal (tilt ≤ 0.77°; 80 is infeasible)
 T_SIM   = 15.0
 P_REF   = np.array([2.0, 1.0, 3.0])         # target hover point
 P0      = P_REF + np.array([-1.0, 0.8, -0.5])
