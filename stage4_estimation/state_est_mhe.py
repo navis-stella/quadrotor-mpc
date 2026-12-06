@@ -4,13 +4,18 @@ state_est_mhe.py — Stage 4b Augmented Lyapunov Moving Horizon Estimator
 Runtime wrapper around the acados MHE OCP (ocp_config_mhe.py) for the
 augmented state — the MHE counterpart of state_est_ekf.py.
 
-    State:        z = [x(13); f(4); d(6)]  ∈ R^23  (augmented thrust-lag model)
+    State:        z = [x(13); Ω(4); d(6)]  ∈ R^23  (rotor speeds, inside the OCP)
     Measurement:  y = [p; q; ω]            ∈ R^10  (position, quaternion, angular velocity)
-    Known input:  thrust commands f_cmd
+    Known input:  rotor-speed commands ν = √(f_cmd / k_f)
 
-Model sources (quadrotor_model) — shared with the Stage 4a EKF:
-    - Augmented dynamics  (create_thrust_lag_mhe_model = f_aug + process noise w)
+Model sources (quadrotor_model):
+    - Augmented dynamics  (create_rotor_mhe_model = f_aug + process noise w;
+                           the plant's speed loop, as the EKF, in Ω)
     - Measurement model   (measurement_expr)
+
+Interface in thrust units, as the EKF: z0, the returned ẑ = [x; f; d] and
+the commands f_cmd; Ω ↔ f, ν ↔ f_cmd are converted here (core/rotor_mpc).
+The buffers and the arrival prior stay in Ω (the certificate's P is there).
 
 
 Tuning: none by hand. P, Q, R, the decay κ and the minimum horizon T_min
@@ -41,7 +46,8 @@ from collections import deque
 
 import numpy as np
 
-from core.quadrotor_model             import quat_normalize, f_hover, NU, NY, NZM
+from core.quadrotor_model             import quat_normalize, OMEGA_ROTOR_HOVER, NU, NY, NZM
+from core.rotor_mpc                   import to_speed_state, to_thrust_state, speed_command
 from stage4_estimation.ocp_config_mhe import (
     export_drone_mhe_solver, load_mhe_params, pack_mhe_param,
     MHE_PARAMS_PATH, HORIZON_FACTOR,
@@ -54,11 +60,11 @@ class MovingHorizonEstimator:
 
     Args:
         Ts:             sample time [s]
-        z0:             initial prior z̄₀ (23,)
+        z0:             initial prior z̄₀ (23,) = [x; f; d] (thrust units)
         cert_path:      i-iIOSS certificate (detectability_check.py)
         horizon_factor: N = ⌈c·T_min/Ts⌉, c > 1
         omega_box: impose the certified state box (8c): |ω̂| ≤ ω_max
-                   and F_MIN ≤ f̂ᵢ ≤ F_MAX
+                   and Ω_MIN ≤ Ω̂ᵢ ≤ Ω_MAX
     """
 
     name = 'MHE'
@@ -81,7 +87,7 @@ class MovingHorizonEstimator:
             omega_max=self.cert['omega_max'] if omega_box else None,
             **solver_kw)
 
-        z0 = quat_normalize(np.asarray(z0, dtype=float).copy())
+        z0 = to_speed_state(quat_normalize(np.asarray(z0, dtype=float).copy()))
         assert z0.shape == (nz,), f'z0 shape {z0.shape}'
 
         # ── Rolling buffers (length N) ──────────────────────────
@@ -104,10 +110,10 @@ class MovingHorizonEstimator:
     def step(self, y: np.ndarray, u_prev: np.ndarray = None) -> np.ndarray:
         """
         One sample: store u_{k-1}, solve over the window y_{k-n..k-1},
-        store y_k for the next call. Returns ẑ_k (23,).
+        store y_k for the next call. u_prev in N (f_cmd); returns ẑ_k = [x; f; d].
         """
         if u_prev is not None:
-            self.u_buf.append(np.asarray(u_prev, dtype=float))
+            self.u_buf.append(speed_command(u_prev))
 
         if len(self.y_buf) == 0:                 # k = 0: no past data
             z_hat = self.z_buf[0].copy()
@@ -116,7 +122,7 @@ class MovingHorizonEstimator:
             self.z_buf.append(z_hat)
 
         self.y_buf.append(np.asarray(y, dtype=float))
-        return z_hat.copy()
+        return to_thrust_state(z_hat)
 
     def info(self) -> str:
         """One-line description for the closed-loop summary."""
@@ -134,7 +140,7 @@ class MovingHorizonEstimator:
         """
         The n = len(y_buf) data samples fill the LAST n stages
         (nodes N-n..N-1); the prior sits at node N-n. For n < N the leading
-        N-n nodes are padding: no measurement, no arrival, hover thrust —
+        N-n nodes are padding: no measurement, no arrival, hover speed —
         z₀ is free there and the penalized w makes the optimum pass
         straight through them.
         """
@@ -154,7 +160,7 @@ class MovingHorizonEstimator:
                                      prior, self.y_buf[j], self.u_buf[j])
             else:
                 p_i = pack_mhe_param(t_age, 0.0, 0.0,
-                                     prior, np.zeros(NY), np.full(NU, f_hover))
+                                     prior, np.zeros(NY), np.full(NU, OMEGA_ROTOR_HOVER))
             solver.set(i, 'p', p_i)
             solver.set(i, 'x', self.z_init[i])
             solver.set(i, 'u', self.w_init[i])

@@ -61,10 +61,10 @@ def default_ekf_Q(Ts: float) -> np.ndarray:
                                through ω, so this can stay modest without
                                hurting responsiveness.
     Thrust states (unmeasured):
-        Q_c,thr = 1e-2 N²/s →  covers the rotor plant's lag mismatch for large
-                               steps (spin-up slower, spin-down faster than
-                               ḟ = (f_cmd − f)/τ_m); without it f̂ would follow
-                               the model lag of the commands exactly.
+        Q_c,thr = 1e-2 N²/s →  small thrust process noise (tuned when the
+                               model lag was linear; it now is the plant's speed
+                               loop); without it f̂ would follow the model lag of
+                               the commands exactly.
     """
     Q_c = np.zeros((NZM, NZM))
     Q_c[0:3,   0:3]   = 2e-5 * np.eye(3)     # pos    (measured)

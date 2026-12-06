@@ -189,19 +189,19 @@ Both variants share every setting with Stage 1 except the terminal treatment:
 
 | Item | Stage 2a (QIH) | Stage 2b (DARE) |
 |---|---|---|
-| Model, stage cost, bounds | Stage 1: 17 states, $`y = [x;\, f;\, f_{\text{cmd}}]`$, $`W = \mathrm{blkdiag}(Q, Q_f, R_{\text{cmd}})`$, $`f_{\min} \le f_{\text{cmd}} \le f_{\max}`$ | same |
+| Model, stage cost, bounds | Stage 1: 17 states (rotor speeds; cost and bounds in thrust units), $`y = [x;\, f;\, f_{\text{cmd}}]`$, $`W = \mathrm{blkdiag}(Q, Q_f, R_{\text{cmd}})`$, $`f_{\min} \le f_{\text{cmd}} \le f_{\max}`$ | same |
 | Terminal cost | $W_e = P_{\text{lyap}}$ (continuous-time, 16 states + $q_w$) | $W_e = P_{\text{lqr}}$ (discrete-time, $T_s$-scaled weights, 16 states + $q_w$) |
 | Terminal constraint | `con_h_expr_e` $`= \Delta x_N^\top P_{\text{set}}\, \Delta x_N \in [0, \alpha]`$, `idxsh_e = [0]` | none |
 | Slack penalties | $z_u = 10^3$, $Z_u = 10^5$ (upper side only) | — |
-| Offline result | $R_{\text{aux}} = 10 R$, $\kappa = 0.76$, $\alpha = 2.8 \cdot 10^{-5}$ | $P_{\text{lqr}}$, printed with its ratio to $T_s Q$ |
-| Horizon, solver | $N = 20$, $T = 1$ s, `SQP_RTI`, ERK4 with 2 steps per interval, Gauss-Newton, HPIPM | same |
+| Offline result | $R_{\text{aux}} = 10 R$, $\kappa = 0.76$, $\alpha = 3.6 \cdot 10^{-6}$ | $P_{\text{lqr}}$, printed with its ratio to $T_s Q$ |
+| Horizon, solver | $N = 20$, $T = 1$ s, `SQP_RTI` with AS-RTI level D (as Stage 1), ERK4 with 2 steps per interval, Gauss-Newton, HPIPM | same |
 
 $P_{\text{lyap}}$, $\alpha$ and $x_{\text{ref}}$ are baked into the generated code as numeric
 constants, so `ocp_config_qih.py` must be rebuilt (or the reference passed as an acados
 parameter) if $x_{\text{ref}}$ changes at runtime.
 
 ```bash
-./run.sh stage2_terminal/compute_qih_params.py   # gain sweep + terminal-set check (≈ 1 min)
+./run.sh stage2_terminal/compute_qih_params.py   # gain sweep + terminal-set check (several minutes)
 ./run.sh stage2_terminal/simulate_qih.py         # → results/stage2a_qih/
 ./run.sh stage2_terminal/simulate_dare.py        # → results/stage2b_dare/
 ```
@@ -229,57 +229,71 @@ the migration aligned them with Stage 1.)
 
 | $s$ in $R_{\text{aux}} = s R$ | $\alpha$ | limited by | $\kappa$ | $p_x$ half-width | log volume |
 |---|---|---|---|---|---|
-| 1 (LQR gain of the cost) | $9.2 \cdot 10^{-7}$ | decrease condition | 0.90 | 0.14 mm | −107.3 |
-| **10** | $\mathbf{2.8 \cdot 10^{-5}}$ | decrease condition | 0.76 | **0.81 mm** | **−80.9** |
-| 100 | $1.5 \cdot 10^{-5}$ | decrease condition | 0.47 | 0.63 mm | −88.1 |
-| $10^3$ | $9.0 \cdot 10^{-7}$ | decrease condition | 0.26 | 0.16 mm | −113.5 |
-| $10^4$ | $1.1 \cdot 10^{-7}$ | decrease condition | 0.14 | 0.06 mm | −133.6 |
-| $10^5$ | $2.0 \cdot 10^{-9}$ | decrease condition | 0.08 | 0.01 mm | −170.2 |
+| 1 (LQR gain of the cost) | $3.1 \cdot 10^{-7}$ | decrease condition | 0.90 | 0.08 mm | −116.1 |
+| **10** | $\mathbf{3.6 \cdot 10^{-6}}$ | decrease condition | 0.76 | **0.29 mm** | **−97.2** |
+| 100 | $2.3 \cdot 10^{-6}$ | decrease condition | 0.47 | 0.25 mm | −102.9 |
+| $10^3$ | $2.2 \cdot 10^{-7}$ | decrease condition | 0.26 | 0.08 mm | −124.8 |
+| $10^4$ | $1.1 \cdot 10^{-8}$ | decrease condition | 0.14 | 0.02 mm | −152.7 |
+| $10^5$ | $5.2 \cdot 10^{-10}$ | decrease condition | 0.08 | < 0.01 mm | −181.1 |
 
 The "half-width" is the largest $|p_x|$ in $\Omega_\alpha$ with all other coordinates at hover,
 $`(\alpha\, (P^{-1})_{11})^{1/2}`$. A slower $K$ means a smaller $\kappa$, so less margin to absorb
 $\varphi$; a faster one moves the commands further for the same state. $s = 10$ balances the two.
-Its half-widths, one coordinate at a time: position 0.70–0.81 mm, velocity 3.2–6.6 mm/s, tilt
-$q_{x,y}$ 0.001 (≈ 0.11°), body rates $p, q$ 0.046 rad/s, $r$ 0.021 rad/s, thrusts ±0.16 N.
+Its half-widths, one coordinate at a time: position 0.25–0.29 mm, velocity 1.2–2.4 mm/s, tilt
+$q_{x,y}$ 0.00035 (≈ 0.04°), body rates $p, q$ 0.016 rad/s, $r$ 0.007 rad/s, thrusts ±0.06 N.
 
-**What sets the size: the rotor reaction.** Without the rotor torque in the model (tag
+The maximum of $m$ over the ellipsoid is found by sampling (20 000 points, half on the boundary)
+and local maximization from the 20 worst samples. With 4 000 samples and 5 local searches the
+sweep missed worst points: it picked $s = 100$ with an $\alpha$ 3.6 times too large, and the
+simulation check below failed.
+
+**What sets the size: the speed loop's curvature.** Without the rotor torque in the model (tag
 `rigid-body` up to the motor model, and the motor model before the rotor torque) the same sweep
 gave $\alpha = 2.3 \cdot 10^{-3}$ at $s = 10$, a half-width of 7.5 mm, and at $s = 1$ the input
-bounds were the limit. The yaw row now contains the motors' reaction $`J_R \sum_i s_i \dot\Omega_i`$,
-with $`\dot\Omega_i`$ linear in $`(f_{\text{cmd},i})^{1/2}`$. The square root is concave: when the
-local controller tilts the drone it raises the command on one rotor of a pair and lowers it on the
-other, both spinning the same way, and the two speed changes do not cancel. The net yaw reaction is
-quadratic in the differential command, and with $\partial \dot r / \partial f_{\text{cmd}} = 2.3$
-rad/s² per N the curvature is large. A test with the reaction linearized at hover (same
-linearization, same gain) gives back $\alpha = 2.7 \cdot 10^{-3}$, 7.9 mm. So it is this curvature
-that the $\kappa$ margin has to absorb, and it shrinks the certified set about tenfold per axis.
+bounds were the limit. The model now contains the plant's speed loop in full. Its rotor speeds
+$`\Omega_i = (f_i / k_f)^{1/2}`$ and their rates $`\dot\Omega_i`$, linear in
+$`(f_{\text{cmd},i})^{1/2}`$, are concave in thrust and command. Two terms grow from that:
 
-The simulation check confirms it on the nonlinear model: from 40 boundary points the
-commands stay within $[2.34, 2.55]$ N, $x^\top P x$ never exceeds $0.991\,\alpha$, and
-$x^\top P x + \int x^\top Q^* x$ never increases (largest step $`-5 \cdot 10^{-11}\, V(0)`$).
+- The motors' reaction $`J_R \sum_i s_i \dot\Omega_i`$ in the yaw row. When the local controller
+  tilts the drone it raises the command on one rotor of a pair and lowers it on the other, both
+  spinning the same way, and the two speed changes do not cancel. The net yaw reaction is
+  quadratic in the differential command, and with $\partial \dot r / \partial f_{\text{cmd}} = 2.3$
+  rad/s² per N the curvature is large. With the first-order thrust lag and only this term, the
+  sweep gave $\alpha = 2.8 \cdot 10^{-5}$ (0.81 mm); with the reaction linearized at hover as well,
+  $\alpha = 2.7 \cdot 10^{-3}$ (7.9 mm).
+- The thrust lag itself, $\dot f = 2 k_f \Omega \dot\Omega$, which spins down faster than it spins up.
+  It brings $\alpha$ from $2.8 \cdot 10^{-5}$ to $3.6 \cdot 10^{-6}$.
+
+So it is the curvature of the speed loop that the $\kappa$ margin has to absorb; it shrinks the
+certified set about 25 times per axis compared with a linear lag and no reaction torque.
+
+The simulation check confirms the result on the nonlinear model: from 40 boundary points the
+commands stay within $[2.41, 2.49]$ N, $x^\top P x$ never exceeds $0.991\,\alpha$, and
+$x^\top P x + \int x^\top Q^* x$ never increases (largest step $`-8 \cdot 10^{-11}\, V(0)`$).
 
 ### 5.2 Stage 2a — when does the trajectory enter $\Omega_\alpha$?
 
 ![QIH terminal constraint diagnostic](../results/stage2a_qih/terminal-constraint_diagnostic.png)
 
 The plot shows the predicted terminal value $`V_N = \Delta x_N^\top P_{\text{set}}\, \Delta x_N`$
-against $\alpha = 2.8 \cdot 10^{-5}$ on a log scale.
+against $\alpha = 3.6 \cdot 10^{-6}$ on a log scale.
 
-- **Start:** $V_N \approx 109$, about $3.9 \cdot 10^6$ times $\alpha$. A hard terminal constraint
+- **Start:** $V_N \approx 0.9$, about $2 \cdot 10^5$ times $\alpha$. A hard terminal constraint
   would be infeasible here; the slack is active and the solver keeps returning solutions.
-- **Transient:** after the first sample $V_N$ drops to $\approx 1$ and then decreases essentially
-  monotonically. The small steps come from `SQP_RTI` performing one QP iteration per sample.
-- **Entry:** $V_N$ crosses $\alpha$ at $t \approx 1.85$ s, so the constraint is relaxed in 37 % of
+- **Transient:** after the first sample $V_N$ is $\approx 1.2$ and then decreases essentially
+  monotonically. The steps are gradual because each sample does a fixed, small amount of
+  optimization (two SQP iterations in the AS-RTI preparation, one QP after the measurement).
+- **Entry:** $V_N$ crosses $\alpha$ at $t \approx 2.15$ s, so the constraint is relaxed in 43 % of
   the steps. From then on the slack is zero and the QIH guarantee applies; $V_N$ keeps falling
   to $\approx 10^{-11}$ by the end.
 
 This is the central finding of Stage 2a. Even with the direct decrease condition and the best
-auxiliary gain, the certified terminal region is small: positions within millimetres of the
-target, tilt within about a tenth of a degree. The guarantee covers the last 63 % of the run,
-when the predicted terminal state is already near hover, and says nothing about the first two
-seconds, where the controller does the real work. What limits the region is the quadrotor's
-nonlinearity: the attitude kinematics and the thrust direction $R(q)e_z$ couple the states
-quadratically, the rotor reaction is quadratic in the differential command (§5.1, the dominant
+auxiliary gain, the certified terminal region is small: positions within a third of a millimetre
+of the target, tilt within a few hundredths of a degree. The guarantee covers the last 57 % of
+the run, when the predicted terminal state is already near hover, and says nothing about the
+first two seconds, where the controller does the real work. What limits the region is the
+quadrotor's nonlinearity: the attitude kinematics and the thrust direction $R(q)e_z$ couple the
+states quadratically, the rotor speeds are concave in thrust and command (§5.1, the dominant
 term), and a stabilizing linear controller can only absorb that within a small neighborhood of
 hover.
 
@@ -287,8 +301,8 @@ hover.
 
 The state and input trajectories of Stage 2a and 2b are visually almost identical to those of
 [Stage 1](stage1_basic_nmpc.md#5-results). Position is within 1 cm of the target from
-$t = 1.90$ s (Stage 1), $1.95$ s (2a) and $1.95$ s (2b); the pitch peaks are $+24.9°$, $+24.2°$
-and $+23.2°$. This is expected: in this nominal scenario the Stage 1 controller already
+$t = 1.90$ s (Stage 1), $1.90$ s (2a) and $1.95$ s (2b); the pitch peaks are $+22.6°$, $+22.6°$
+and $+21.4°$. This is expected: in this nominal scenario the Stage 1 controller already
 converges, and the terminal ingredients only change the weighting of the last predicted
 state, which has little effect once the trajectory is near hover. What Stage 2 adds is a
 *proof* of behavior, not a different trajectory. The figures are in `results/stage2a_qih/` and

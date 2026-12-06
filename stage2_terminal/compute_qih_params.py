@@ -120,7 +120,7 @@ def _decrease_margin_function(K: np.ndarray, P: np.ndarray, Q_star: np.ndarray) 
 
 
 def _max_margin(m_fun: ca.Function, Z: np.ndarray, L_inv_T: np.ndarray,
-                P: np.ndarray, alpha: float, n_local: int = 5):
+                P: np.ndarray, alpha: float, n_local: int = 20):
     """
     Estimated max of m over {x : x^T P x <= alpha}: the sampled maximum over
     x = √α · L^{-T} z (z in the unit ball), refined by SLSQP from the
@@ -149,7 +149,7 @@ def compute_qih_offline_parameters(Q:              np.ndarray,
                                    qw_weight:      float,
                                    r_aux_scale:    float = None,
                                    kappa_fraction: float = 0.5,
-                                   n_samples:      int   = 4000,
+                                   n_samples:      int   = 20000,
                                    n_bisect:       int   = 30,
                                    seed:           int   = 0):
     """

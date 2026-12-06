@@ -10,14 +10,16 @@ Single source of the physics for every stage. Contains:
   - Measurement model y = [p; q; ω]     (sensor, EKF, MHE, observability)
   - Rigid-body hover linearization      (block of the thrust-lag linearization,
                                           core/motor_check)
-  - Tracking model x̃ = [x; f; p_a]       (Stage 5 tracking MPC on the motor
+  - Tracking model x̃ = [x; Ω; p_a]       (Stage 5 tracking MPC on the motor
                                           model: artificial reference as
                                           constant extra state)
-  - Motor dynamics                      (thrust COMMAND as input: MPC model
-                                          [x; f] with ḟ = (f_cmd − f)/τ_m,
-                                          plant [x; Ω] with rotor-speed loop
-                                          and f = k_f Ω²; check: core/motor_check;
-                                          both with the rotor torque J_R
+  - Motor dynamics                      (plant [x; Ω] with the rotor-speed
+                                          loop, f = k_f Ω²; MPC model in the
+                                          same speed coordinates, input Ω_cmd
+                                          (core/rotor_mpc); thrust-coordinate
+                                          form [x; f], ḟ = 2 k_f Ω Ω̇ for the
+                                          estimators; check: core/motor_check;
+                                          all with the rotor torque J_R
                                           (reaction + gyroscopic, J_ROTOR))
   - Augmented model z = [x; f; d]       (EKF: CasADi step + Jacobian,
                                           MHE: acados model with process noise)
@@ -75,7 +77,7 @@ Disturbance (Stage 3 onward):
         MPC prediction  create_thrust_lag_disturbance_model()   p = d̂        (parameter)
         Plant           create_rotor_plant()                    p = d_true   (parameter)
         EKF             get_thrust_lag_augmented_step()         z = [x; f; d], ḋ = 0
-        MHE             create_thrust_lag_mhe_model()           z = [x; f; d], ż = f_aug + w
+        MHE             create_rotor_mhe_model()                z = [x; Ω; d], ż = f_aug + w
 
 Measurement (Stage 4):
     y = [px, py, pz, qw, qx, qy, qz, p, q, r]   (NY = 10)
@@ -389,7 +391,7 @@ def get_hover_linearization():
 # Tracking Model  (Stage 5 — artificial reference)
 # ═════════════════════════════════════════════════════════════════
 NA  = 3          # artificial reference y_a = p_a (hover position; yaw fixed at 0)
-NXA = NX + NM + NA   # 20 — tracking-MPC state x̃ = [x (13); f (4); p_a (3)]  (motor model)
+NXA = NX + NM + NA   # 20 — tracking-MPC state x̃ = [x (13); Ω (4); p_a (3)]  (thrust view: f)
 
 # Terminal equality x_N = x_a(p_a) is imposed on these 16 entries of [x; f].
 # qw is left out: the dynamics keep ‖q‖ = 1, so with qx = qy = qz = 0
@@ -436,26 +438,28 @@ def create_tracking_model() -> AcadosModel:
     """
     Motor-dynamics model augmented with the artificial reference as a state:
 
-        x̃ = [x (13); f (4); p_a (3)],   [ẋ; ḟ] = thrust-lag model,   ṗ_a = 0
+        x̃ = [x (13); Ω (4); p_a (3)],   [ẋ; Ω̇] = rotor-speed MPC model,   ṗ_a = 0
 
-    input f_cmd (4). acados has no 'global' decision variable shared by all
-    shooting nodes. Making p_a a state with zero dynamics gives exactly
-    that: its value at node 0 is free (only [x; f] is fixed by the initial
-    condition) and the dynamics copy it unchanged to every node — one
-    decision variable p_a.
+    input ν = Ω_cmd (4), rotor-speed coordinates as create_rotor_mpc_model
+    (the OCP sees thrusts through core.rotor_mpc.thrust_view). acados has no
+    'global' decision variable shared by all shooting nodes. Making p_a a
+    state with zero dynamics gives exactly that: its value at node 0 is free
+    (only [x; Ω] is fixed by the initial condition) and the dynamics copy it
+    unchanged to every node — one decision variable p_a.
 
     The reference r is NOT part of the model; the OCP adds it as parameter
     (it only enters the offset cost V_o, never a constraint).
     """
-    s   = _build_thrust_lag_symbols()
+    x   = ca.SX.sym('x', NXM)
+    u   = ca.SX.sym('omega_cmd', NU)
     p_a = ca.SX.sym('p_a', NA)
 
     model             = AcadosModel()
     model.name        = 'quadrotor_tracking'
-    model.x           = ca.vertcat(s['x'], p_a)
-    model.u           = s['u']
+    model.x           = ca.vertcat(x, p_a)
+    model.u           = u
     model.xdot        = ca.SX.sym('xdot', NXA)
-    model.f_expl_expr = ca.vertcat(_build_thrust_lag_f_expl(s), ca.SX.zeros(NA))
+    model.f_expl_expr = ca.vertcat(_speed_loop_f_expl(x, u), ca.SX.zeros(NA))
 
     return model
 
@@ -473,20 +477,25 @@ def create_tracking_model() -> AcadosModel:
 #       Ω̇     = (ω_cmd − Ω) / τ_m                       closed speed loop
 #       f     = k_f Ω²                                  thrust on the body
 #
-#   MPC model  (create_thrust_lag_model)   thrusts f as states — what the MPC sees:
-#       ḟ = (f_cmd − f) / τ_m
+#   MPC model  (create_thrust_lag_model)   thrusts f as states — what the MPC sees,
+#   the same speed loop written in f (Ω = √(f/k_f), Ω̇ as in the plant):
+#       ḟ = 2 k_f Ω Ω̇ = (f_cmd − f) · 2Ω / (ω_cmd + Ω)
 #
 #   Both carry the rotor torque τ_rot (rotor_torque, see J_ROTOR): the plant
-#   with its own Ω, Ω̇; the MPC model (and the EKF) with Ω = √(f/k_f) and the
-#   plant's Ω̇ = (√(f_cmd/k_f) − Ω)/τ_m; the certified MHE with both linearized
-#   at hover (_build_thrust_lag_symbols, rotor='hover').
+#   with its own Ω, Ω̇; the thrust-coordinate model (and the EKF) with
+#   Ω = √(f/k_f) and the plant's Ω̇ = (√(f_cmd/k_f) − Ω)/τ_m.
 #
-# Both agree to first order: ḟ = 2 k_f Ω Ω̇ = (f_cmd − f) · 2Ω / (ω_cmd + Ω),
-# and the factor 2Ω / (ω_cmd + Ω) is 1 for small steps. Large steps make
-# the plant slower when spinning up (ω_cmd > Ω: factor < 1) and faster when
-# spinning down (factor > 1) — a real, small plant–model mismatch, as on
-# hardware (core/motor_check: t63 = 35 ms to full throttle, 18 ms to idle,
-# 30 ms for small steps).
+# The factor 2Ω / (ω_cmd + Ω) is 1 for small steps; large steps make the
+# rotors slower when spinning up (ω_cmd > Ω: factor < 1) and faster when
+# spinning down (factor > 1) (core/motor_check: t63 = 35 ms to full throttle,
+# 18 ms to idle, 30 ms for small steps). The first-order lag (f_cmd − f)/τ_m
+# misses −(√f_cmd − √f)²/τ_m: in hard thrust reversals a model with it under-
+# predicts the torque and the body rate overshoots its bound (Stage 4, up to
+# 2.6 rad/s for a 1.7 rad/s bound) — hence the exact speed loop everywhere.
+# The OCPs and the MHE use it in rotor-speed coordinates (create_rotor_mpc_model,
+# create_rotor_mhe_model): there the lag is linear and only f = k_f Ω² is
+# nonlinear, which a Gauss-Newton step linearizes well; in f the lag has
+# ∂ḟ/∂f_cmd ∝ 1/√f_cmd (core/rotor_mpc).
 #
 # Full state feedback measures Ω (ESC rpm telemetry) and hands the MPC
 # f = k_f Ω²  (rotor_to_thrust_state).
@@ -532,44 +541,32 @@ def thrust_to_rotor_state(x_model: np.ndarray) -> np.ndarray:
     return x_plant
 
 
-def _build_thrust_lag_symbols(rotor: str = 'exact'):
+def _build_thrust_lag_symbols():
     """
     Core symbols of the motor-dynamics MPC model: state [x (13); f (4)],
     input u = f_cmd (4). The wrench comes from the thrust STATES f, so
     _build_f_expl (which reads only x[0:13], T_total and tau) is reused as is.
 
-    rotor: how the rotor torque (rotor_torque) enters, with the rotor speeds
-    and accelerations of the plant's speed loop written in f and f_cmd:
-      'exact'  Ω = √(f / k_f),   Ω̇ = (√(f_cmd / k_f) − Ω) / τ_m
-               (MPC models, EKF). The yaw row depends on the command directly.
-      'hover'  both linearized at hover, k_h = 1 / (2√(k_f f_hover)):
-               Ω = Ω_hover + k_h (f − f_hover),   Ω̇ = k_h (f_cmd − f) / τ_m
-               (certified MHE: ∂f/∂z then depends on f only through Σf and
-               Σsᵢfᵢ, and not on the command — detectability_check)
-      'none'   no rotor torque
+    The plant's speed loop written in f and f_cmd (EKF, offline analyses):
+        Ω = √(f / k_f),   Ω̇ = (√(f_cmd / k_f) − Ω) / τ_m,   ḟ = 2 k_f Ω Ω̇
+    with the rotor torque rotor_torque(x, Ω, Ω̇) — the yaw row depends on the
+    command directly. At hover ḟ agrees with the first-order lag
+    (f_cmd − f)/τ_m to first order, so the hover linearization is that of the lag.
     """
     x  = ca.SX.sym('x', NXM)
     u  = ca.SX.sym('f_cmd', NU)
     f  = x[NX:NXM]
     wrench = ca.mtimes(ca.DM(MIXER), f)
-    s = {'x': x, 'u': u, 'T_total': wrench[0], 'tau': wrench[1:4]}
-    if rotor == 'exact':
-        Omega = _rotor_speed_from_thrust(f)
-        s['tau_rot'] = rotor_torque(x, Omega,
-                                    (_rotor_speed_from_thrust(u) - Omega) / TAU_MOTOR)
-    elif rotor == 'hover':
-        k_h = 1.0 / (2.0 * np.sqrt(K_F * f_hover))
-        s['tau_rot'] = rotor_torque(x, OMEGA_ROTOR_HOVER + k_h * (f - f_hover),
-                                    k_h * (u - f) / TAU_MOTOR)
-    elif rotor != 'none':
-        raise ValueError(f"rotor must be 'exact', 'hover' or 'none', not {rotor!r}")
-    return s
+    Omega     = _rotor_speed_from_thrust(f)
+    Omega_dot = (_rotor_speed_from_thrust(u) - Omega) / TAU_MOTOR
+    return {'x': x, 'u': u, 'T_total': wrench[0], 'tau': wrench[1:4],
+            'tau_rot': rotor_torque(x, Omega, Omega_dot),
+            'f_dot':   2.0 * K_F * Omega * Omega_dot}
 
 
 def _build_thrust_lag_f_expl(s, d=None):
-    """[ẋ; ḟ] = [f(x, f, d); (f_cmd − f) / τ_m]."""
-    f_state = s['x'][NX:NXM]
-    return ca.vertcat(_build_f_expl(s, d), (s['u'] - f_state) / TAU_MOTOR)
+    """[ẋ; ḟ] = [f(x, f, d); ḟ(f, f_cmd)]  (ḟ: see _build_thrust_lag_symbols)."""
+    return ca.vertcat(_build_f_expl(s, d), s['f_dot'])
 
 
 def create_thrust_lag_model() -> AcadosModel:
@@ -646,19 +643,25 @@ def get_thrust_lag_hover_linearization():
     return A_c.full(), B_c.full()
 
 
+def _speed_loop_f_expl(x, omega_cmd, d=None):
+    """[ẋ; Ω̇] on [x (13); Ω (4)] for the rotor speed command omega_cmd (4):
+    Ω̇ = (ω_cmd − Ω)/τ_m, wrench from f = k_f Ω², rotor torque from Ω, Ω̇."""
+    Omega     = x[NX:NXM]
+    Omega_dot = (omega_cmd - Omega) / TAU_MOTOR              # speed loop
+    wrench    = ca.mtimes(ca.DM(MIXER), thrust_from_rotor(Omega))
+    s = {'x': x, 'T_total': wrench[0], 'tau': wrench[1:4],
+         'tau_rot': rotor_torque(x, Omega, Omega_dot)}
+    return ca.vertcat(_build_f_expl(s, d), Omega_dot)
+
+
 def _build_rotor_plant_model() -> AcadosModel:
     """Plant ODE on [x (13); Ω (4)] with f_cmd as input and p = d (see section header)."""
     x     = ca.SX.sym('x', NXM)
     u     = ca.SX.sym('f_cmd', NU)
     d     = ca.SX.sym('d', ND)
-    Omega = x[NX:NXM]
 
     f_cmd_sat = ca.fmin(ca.fmax(u, F_MIN), F_MAX)           # ESC / motor envelope
     omega_cmd = ca.sqrt(f_cmd_sat / K_F)                     # inverse thrust map
-    Omega_dot = (omega_cmd - Omega) / TAU_MOTOR              # speed loop
-    wrench    = ca.mtimes(ca.DM(MIXER), thrust_from_rotor(Omega))
-    s = {'x': x, 'u': u, 'T_total': wrench[0], 'tau': wrench[1:4],
-         'tau_rot': rotor_torque(x, Omega, Omega_dot)}
 
     model             = AcadosModel()
     model.name        = 'quadrotor_rotor_plant'
@@ -666,7 +669,40 @@ def _build_rotor_plant_model() -> AcadosModel:
     model.u           = u
     model.p           = d
     model.xdot        = ca.SX.sym('xdot', NXM)
-    model.f_expl_expr = ca.vertcat(_build_f_expl(s, d), Omega_dot)
+    model.f_expl_expr = _speed_loop_f_expl(x, omega_cmd, d)
+    return model
+
+
+# ─────────────────────────────────────────────────────────────────
+# MPC models in rotor-speed coordinates  (all OCPs, Stages 1–7)
+# ─────────────────────────────────────────────────────────────────
+# State [x (13); Ω (4)], input the speed command ν = Ω_cmd (4), bounds
+# OMEGA_ROTOR_MIN ≤ ν ≤ OMEGA_ROTOR_MAX (= F_MIN ≤ k_f ν² ≤ F_MAX). This is the
+# plant's speed loop itself, Ω̇ = (ν − Ω)/τ_m — linear in (Ω, ν); f = k_f Ω²
+# enters only the wrench. The same physics in thrust coordinates,
+# ḟ = 2√f (√f_cmd − √f)/τ_m, has ∂ḟ/∂f_cmd ∝ 1/√f_cmd: one Gauss-Newton
+# linearization (SQP_RTI) is far off when a command jumps between idle and
+# full thrust, and the closed loop overshoots its rate bound (Stage 4: up to
+# 6.5 rad/s). In speed coordinates the linearization error is small.
+# The OCPs keep their cost and references in thrust units through
+# core.rotor_mpc.thrust_view (f = k_f Ω², f_cmd = k_f ν²); RotorMpcSolver
+# converts at the solver interface.
+
+def create_rotor_mpc_model(disturbance: bool = False) -> AcadosModel:
+    """MPC model [x (13); Ω (4)], input ν = Ω_cmd (4); with disturbance=True
+    p = d (6) as in create_thrust_lag_disturbance_model."""
+    x = ca.SX.sym('x', NXM)
+    u = ca.SX.sym('omega_cmd', NU)
+    d = ca.SX.sym('d', ND) if disturbance else None
+
+    model             = AcadosModel()
+    model.name        = 'quadrotor_rotor_mpc_disturb' if disturbance else 'quadrotor_rotor_mpc'
+    model.x           = x
+    model.u           = u
+    if disturbance:
+        model.p       = d
+    model.xdot        = ca.SX.sym('xdot', NXM)
+    model.f_expl_expr = _speed_loop_f_expl(x, u, d)
     return model
 
 
@@ -711,8 +747,9 @@ def rotor_plant_hover_state() -> np.ndarray:
 # ─────────────────────────────────────────────────────────────────
 # Augmented thrust-lag model z = [x; f; d]  (Stage 3–4 EKF)
 # ─────────────────────────────────────────────────────────────────
-#   ż = [f(x, f, d); (f_cmd − f)/τ_m; 0]   — the MPC model with d as states
-#   (EKF: exact rotor torque as the MPC; MHE: rotor torque linearized at hover).
+#   ż = [f(x, f, d); ḟ(f, f_cmd); 0]   — the MPC model with d as states
+#   (EKF: the exact speed loop written in f; the MHE uses create_rotor_mhe_model
+#   in rotor-speed coordinates).
 #   Measurement on the motor model (Stage 4): y = [p; q; ω] = z[IDX_Y], as on
 #   the rigid body — the thrusts f are NOT measured and are estimated with v, d.
 #   IDX_Y_TL / NYM describe the alternative with ESC rpm telemetry
@@ -722,11 +759,9 @@ IDX_Y_TL = np.concatenate([IDX_Y, np.arange(NX, NXM)])    # [p; q; ω; f] = z[ID
 NYM      = len(IDX_Y_TL)                                  # 14
 
 
-def _build_thrust_lag_augmented(rotor: str = 'exact'):
-    """(z, u, ż) of the augmented thrust-lag model, z = [x (13); f (4); d (6)].
-    rotor: 'exact' (EKF, as the MPC) or 'hover' (certified MHE), see
-    _build_thrust_lag_symbols."""
-    s = _build_thrust_lag_symbols(rotor)
+def _build_thrust_lag_augmented():
+    """(z, u, ż) of the augmented thrust-lag model, z = [x (13); f (4); d (6)]."""
+    s = _build_thrust_lag_symbols()
     d = ca.SX.sym('d', ND)
     z = ca.vertcat(s['x'], d)
     z_dot = ca.vertcat(_build_thrust_lag_f_expl(s, d), ca.SX.zeros(ND))
@@ -777,35 +812,41 @@ def get_thrust_lag_augmented_step(Ts: float, n_steps: int = 2):
     return Phi, F_d
 
 
-def create_thrust_lag_mhe_model() -> AcadosModel:
+def create_rotor_mhe_model() -> AcadosModel:
     """
-    Augmented thrust-lag dynamics as an acados model for the Lyapunov MHE:
+    Augmented model of the Lyapunov MHE in rotor-speed coordinates, as an
+    acados model:
 
-        ż = f_aug(z, f_cmd) + w,     z ∈ R^23,  w ∈ R^23 (additive on every derivative)
+        ż = [f(x, Ω, d); (ν − Ω)/τ_m; 0] + w,   z ∈ R^23,  w ∈ R^23 (additive)
 
-        model.x = z = [x(13); f(4); d(6)]
+        model.x = z = [x(13); Ω(4); d(6)]
         model.u = w         process noise — the MHE's decision variable
-        model.p = f_cmd     known thrust commands (ocp_config_mhe augments model.p)
+        model.p = ν         known rotor-speed commands √(f_cmd/k_f)
+                            (ocp_config_mhe augments model.p)
 
+    The plant's speed loop exactly, in the coordinates of the MPC
+    (create_rotor_mpc_model with d as states): the lag is linear, f = k_f Ω²
+    enters the wrench, the rotor torque uses Ω and Ω̇ = (ν − Ω)/τ_m.
     w_d makes d a random walk: the MHE pays for every change of d̂, and a
     constant d costs nothing once it has been learned.
 
-    Certifiable (detectability_check): d enters linearly with constant
-    coefficients, the commands enter ḟ and ṙ linearly with constant
-    coefficients, and ∂f/∂z depends only on (q, ω, Σf, Σsᵢfᵢ). For that the
-    rotor torque is linearized at hover (rotor='hover'); the EKF and the MPC
-    use the exact √f form, the difference goes to d_τ and the process noise.
+    Certifiable (detectability_check): d and the command enter with constant
+    coefficients, and ∂f/∂z depends only on (q, ω, Ω) — affine in Ω except for
+    T = k_f ΣΩ² in ∂v̇/∂q, which the certificate lifts to its own variable.
     """
-    z, u, z_dot = _build_thrust_lag_augmented(rotor='hover')
+    x = ca.SX.sym('x', NXM)
+    d = ca.SX.sym('d', ND)
+    nu = ca.SX.sym('omega_cmd', NU)
     w = ca.SX.sym('w', NZM)
+    z = ca.vertcat(x, d)
 
     model             = AcadosModel()
-    model.name        = 'quadrotor_thrust_lag_mhe'
+    model.name        = 'quadrotor_rotor_mhe'
     model.x           = z
     model.u           = w
-    model.p           = u
+    model.p           = nu
     model.xdot        = ca.SX.sym('zdot', NZM)
-    model.f_expl_expr = z_dot + w
+    model.f_expl_expr = ca.vertcat(_speed_loop_f_expl(x, nu, d), ca.SX.zeros(ND)) + w
     return model
 
 

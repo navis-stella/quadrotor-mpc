@@ -7,9 +7,9 @@ Stage 1:   W_e = blkdiag(Q, Q_f)   (simple terminal cost)
 Stage 2a:  W_e = P_lyap            (QIH — terminal cost + terminal set constraint)
 Stage 2b:  W_e = P_lqr             (DARE-based terminal cost, no terminal constraint)  ← THIS FILE
 
-Prediction model, stage cost, bounds and solver are Stage 1's (motor-dynamics
-model [x; f], input f_cmd, weights imported from ocp_config_basic); only the
-terminal weight changes.
+Prediction model, stage cost, bounds and solver are Stage 1's (motor model in
+rotor-speed coordinates, cost in thrust units [x; f], f_cmd, weights imported
+from ocp_config_basic); only the terminal weight changes.
 
 Design rationale — why Stage 2b relaxes QIH:
     The QIH terminal set Omega_alpha (Stage 2a) is small: the trajectory
@@ -41,7 +41,8 @@ import casadi as ca
 from scipy.linalg import block_diag
 from acados_template import AcadosOcp, AcadosOcpSolver
 
-from core.quadrotor_model          import create_thrust_lag_model, f_hover, F_MIN, F_MAX, NXM, NU
+from core.quadrotor_model          import create_rotor_mpc_model, f_hover, NXM, NU
+from core.rotor_mpc                import thrust_view, NU_MIN, NU_MAX, RotorMpcSolver, configure_solver
 from core.terminal_cost            import compute_thrust_lag_dare_terminal_cost
 from core.codegen                  import build_path
 from stage1_basic.ocp_config_basic import Q, Q_F, R_CMD
@@ -72,12 +73,14 @@ def create_solver(x_ref:     np.ndarray,
     Constraints:
         F_MIN <= f_cmd,i <= F_MAX   for each motor
 
-    Solver:  SQP_RTI + ERK4 (2 steps per shooting interval, for the motor lag)
+    Solver:  SQP_RTI with advanced-step preparation (AS-RTI level D, core.rotor_mpc)
+             + ERK4 (2 steps per shooting interval, for the motor lag)
 
     Returns:
         AcadosOcpSolver ready to be called in the simulation loop
     """
-    model = create_thrust_lag_model()
+    model = create_rotor_mpc_model()
+    x_f, u_f = thrust_view(model.x, model.u)
     ocp   = AcadosOcp()
     ocp.model = model
 
@@ -88,8 +91,8 @@ def create_solver(x_ref:     np.ndarray,
     ocp.cost.cost_type   = 'NONLINEAR_LS'
     ocp.cost.cost_type_e = 'NONLINEAR_LS'
 
-    ocp.model.cost_y_expr   = ca.vertcat(model.x, model.u)  # stage:    [x; f; f_cmd] (21-dim)
-    ocp.model.cost_y_expr_e = model.x                       # terminal: [x; f]        (17-dim)
+    ocp.model.cost_y_expr   = ca.vertcat(x_f, u_f)          # stage:    [x; f; f_cmd] (21-dim)
+    ocp.model.cost_y_expr_e = x_f                           # terminal: [x; f]        (17-dim)
 
     # ── Terminal Cost: DARE-based P_lqr (Stage 2b) ─────────────
     P_lqr = compute_thrust_lag_dare_terminal_cost(block_diag(Q, Q_F), R_CMD, Ts)
@@ -104,14 +107,14 @@ def create_solver(x_ref:     np.ndarray,
     # ── Constraints ─────────────────────────────────────────────
     ocp.constraints.x0 = np.zeros(NXM)                 # updated at runtime
 
-    ocp.constraints.lbu   = np.full(NU, F_MIN)
-    ocp.constraints.ubu   = np.full(NU, F_MAX)
+    ocp.constraints.lbu   = NU_MIN
+    ocp.constraints.ubu   = NU_MAX
     ocp.constraints.idxbu = np.arange(NU)
 
     # ── Solver Options ───────────────────────────────────────────
     ocp.solver_options.N_horizon       = N
     ocp.solver_options.tf              = T_horizon
-    ocp.solver_options.nlp_solver_type = 'SQP_RTI'
+    configure_solver(ocp)                   # SQP_RTI, advanced-step level D (core.rotor_mpc)
     ocp.solver_options.integrator_type = 'ERK'
     ocp.solver_options.sim_method_num_stages = 4
     ocp.solver_options.sim_method_num_steps  = 2       # τ_m < Ts (see ocp_config_basic)
@@ -120,4 +123,4 @@ def create_solver(x_ref:     np.ndarray,
     ocp.solver_options.print_level     = 0
 
     ocp.code_export_directory = build_path('c_generated_code')
-    return AcadosOcpSolver(ocp, json_file=build_path(f'{ocp.model.name}_ocp.json'))
+    return RotorMpcSolver(AcadosOcpSolver(ocp, json_file=build_path(f'{ocp.model.name}_ocp.json')))

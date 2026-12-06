@@ -18,7 +18,8 @@ Stage 7a:
     min_u  Σ_{i<N} ‖ [e(x_i, x_r,i); u_i − u_r,i] ‖²_W  +  ‖ e(x_N, x_r,N) ‖²_P
            + Σ_{i=1..N} Σ_j  z₁·sⱼ,ᵢ + z₂·sⱼ,ᵢ²
     s.t.   x_{i+1} = f(x_i, u_i, d̂),   x_0 = x̂(t),   F_MIN ≤ u_i ≤ F_MAX
-           (motor-dynamics model: x = [body; f], u = f_cmd, as Stage 6)
+           (motor-dynamics model in speed coordinates, written in thrust
+            units x = [body; f], u = f_cmd through core.rotor_mpc, as Stage 6)
            hⱼ(p_i) ≥ −sⱼ,ᵢ,  sⱼ,ᵢ ≥ 0      i = 1..N  (terminal node included)
 
 Pillar constraint (squared distance in the horizontal plane):
@@ -120,7 +121,7 @@ Stage 7b — discrete-time control barrier function (DCBF):
     end of the horizon took slack (up to 0.3 m² at γ = 0.05) — the DCBF
     binds over many nodes against the pull of the tracking cost, so its
     multipliers are larger. With 1e5 the slack stays at solver tolerance
-    (~1e-12) for γ ≥ 0.1 (7e-4 m² at γ = 0.05); the node-0 row held in
+    (~1e-12) for γ ≥ 0.1 (6e-5 m² at γ = 0.05); the node-0 row held in
     the closed loop in every case.
 
 acados mapping:
@@ -142,6 +143,7 @@ from acados_template import AcadosOcp, AcadosOcpSolver, ACADOS_INFTY
 
 import stage6_trajectory.ocp_config_trajectory as traj
 from core.integrators import rk4_step       # F(x, u, p): the OCP's ERK4 step (2 substeps)
+from core.rotor_mpc import RotorMpcSolver
 from core.codegen import build_path
 
 # ─────────────────────────────────────────────────────────────────
@@ -318,8 +320,8 @@ def create_solver(pillars,
         z_l1 = Z_L1 if gamma is None else Z_L1_DCBF
     add_pillar_constraints(ocp, pillars, r_drone, margin, z_l1, z_l2, gamma)
     ocp.code_export_directory = build_path(f'c_generated_code_{name}')
-    return AcadosOcpSolver(ocp, json_file=build_path(f'acados_ocp_{name}.json'),
-                           verbose=False)
+    return RotorMpcSolver(AcadosOcpSolver(ocp, json_file=build_path(f'acados_ocp_{name}.json'),
+                                          verbose=False))
 
 
 # ─────────────────────────────────────────────────────────────────

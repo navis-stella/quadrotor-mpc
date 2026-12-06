@@ -11,7 +11,7 @@ get.
 |---|---|
 | Git tag | `stage7` (13-state model; tag `rigid-body` = all stages before the motor dynamics) |
 | Scene, plant, feedback | as Stage 7a: Stage 6 helix through three pillars, motor-dynamics model, nominal rotor-speed plant, full state feedback |
-| Horizon / solver | $N = 20$, $T = 1$ s, $T_s = 0.05$ s; acados `SQP_RTI`, ERK4 (2 steps), projected shifted warm start |
+| Horizon / solver | $N = 20$, $T = 1$ s, $T_s = 0.05$ s; acados `SQP_RTI` with AS-RTI level D (as Stage 1), ERK4 (2 steps), projected shifted warm start |
 | Obstacle constraint | $`h_j(x_{i+1}) \ge (1-\gamma)\, h_j(x_i)`$, $i = 0, \dots, N-1$, soft |
 | Main run | $\gamma = 0.2$ |
 | Entry point | `./run.sh stage7_obstacle/simulate_obst_dcbf.py [--sweep]` → `results/stage7b_obst_dcbf/` |
@@ -61,7 +61,7 @@ c_j(x_i, u_i) \;=\; h_j\big(F(x_i, u_i)\big) - (1-\gamma)\, h_j(x_i) \;\ge\; 0,
 ```
 
 $F$ (`rk4_step(model, Ts, n_steps=2)`) is built from `model.f_expl_expr` and is the same
-discretization the OCP uses: ERK, 4 stages, **two** steps per interval on the thrust-lag model,
+discretization the OCP uses: ERK, 4 stages, **two** steps per interval on the motor model,
 because $\tau_m = 30$ ms is shorter than $T_s$. On a converged, defect-free trajectory
 $`h_j(F(x_i, u_i)) = h_j(x_{i+1})`$ exactly. With a single RK4 step the lag would be integrated with
 the factor 0.27 instead of $e^{-T_s/\tau_m} = 0.19$, and the DCBF would constrain a different
@@ -100,8 +100,8 @@ $2 \cdot 10^{-5}$ m² in the main run on the motor model.
 - **Larger multipliers.** With the 7a weight $z_1 = 10^4$ the rows at the far end of the horizon
   took slack, up to 0.3 m² at $\gamma = 0.05$. The DCBF binds over many nodes against the pull of
   the tracking cost, so its multipliers exceed $z_1 T_s = 500$. With $z_1 = 10^5$ (`Z_L1_DCBF`) the
-  slack is at solver tolerance ($10^{-12}$) for $\gamma \in \{1, 0.5, 0.1\}$, $6 \cdot 10^{-6}$ m² at
-  $\gamma = 0.2$ and $8 \cdot 10^{-4}$ m² at $\gamma = 0.05$ (motor model).
+  slack is at solver tolerance ($10^{-12}$) for $\gamma \ge 0.1$ and $6 \cdot 10^{-5}$ m² at
+  $\gamma = 0.05$ (motor model).
 
 ## 4. Main run, $\gamma = 0.2$
 
@@ -110,17 +110,17 @@ All figures are in `results/stage7b_obst_dcbf/`.
 | Metric | 7b, $\gamma = 0.2$ | 7a |
 |---|---|---|
 | failed OCP calls | 0 / 457 | 0 / 457 |
-| min gap at samples / between samples | 94.1 / 93.2 mm | 50.0 / 47.4 mm |
-| min gap per pillar P1 / P2 / P3 | 132 / 94 / 134 mm | 50 / 50 / 50 mm |
-| max pillar slack | $8 \cdot 10^{-6}$ m² | $4 \cdot 10^{-12}$ m² |
+| min gap at samples / between samples | 94.2 / 93.2 mm | 50.0 / 47.4 mm |
+| min gap per pillar P1 / P2 / P3 | 131 / 94 / 132 mm | 50 / 50 / 50 mm |
+| max pillar slack | $8 \cdot 10^{-13}$ m² | $2 \cdot 10^{-12}$ m² |
 | avoidance starts before the first crossing ($\lVert p - p_r \rVert > 1$ cm) | 0.90 s | 0.90 s |
-| node-0 row active (closed loop, condition $< 10^{-3}$ m²) | 14.7 % of samples | 3.3 % |
-| $\lVert p - p_r \rVert$ RMS / max | 217 / 449 mm | 176 / 351 mm |
-| max $\lvert\omega\rvert$ / samples at the bound (1.7 rad/s) | 1.73 rad/s / 4.1 % | 1.02 rad/s / 0 % |
-| largest one-sample change of a body rate | 1.33 rad/s | 0.71 rad/s |
-| max tilt | 26.8° | 26.4° |
-| thrust commands | $`[0.43,\, 5.36]`$ N | $`[2.05,\, 5.20]`$ N |
-| MPC time mean / p99 / max | 10.8 / 19.7 / 21.1 ms | 7.9 / 17.2 / 25.9 ms |
+| node-0 row active (closed loop, condition $< 10^{-3}$ m²) | 14.9 % of samples | 3.5 % |
+| $\lVert p - p_r \rVert$ RMS / max | 217 / 448 mm | 176 / 351 mm |
+| max $\lvert\omega\rvert$ / samples at the bound (1.7 rad/s) | 1.80 rad/s / 6.3 % | 1.05 rad/s / 0 % |
+| largest one-sample change of a body rate | 1.41 rad/s | 0.72 rad/s |
+| max tilt | 26.7° | 26.6° |
+| thrust commands | $`[1.01,\, 5.33]`$ N | $`[2.10,\, 5.12]`$ N |
+| MPC time mean / p99 / max | 13.4 / 20.6 / 24.4 ms | 11.5 / 19.5 / 23.3 ms |
 
 Wall-clock times vary between runs: one run of the same $\gamma = 0.2$ problem reported 28 ms mean
 and 117 ms max with an identical solution (same slack to the last digit), the repeat 9.8 ms.
@@ -128,7 +128,8 @@ and 117 ms max with an identical solution (same slack to the last digit), the re
 **What changed with the motor model.** On the 13-state model the DCBF at $\gamma = 0.2$ also made
 the flight *smoother* than 7a (largest rate change 0.97 against 1.62 rad/s, 7a at the rate bound in
 1.5 % of the samples). On the motor model 7a itself swerves gently — its rates stay at 1 rad/s —
-and the DCBF's wider swerve needs *more* rate (1.33 rad/s, 4 % at the bound). What the DCBF still
+and the DCBF's wider swerve needs *more* rate (1.41 rad/s, 6 % at the bound; the peak of
+1.80 rad/s exceeds the soft bound, as the slack allows). What the DCBF still
 buys is clearance: 94–134 mm instead of exactly 50 mm.
 
 ### 4.1 Top view
@@ -138,7 +139,7 @@ buys is clearance: 94–134 mm instead of exactly 50 mm.
 </p>
 
 The quadrotor passes on the same sides as in 7a, but the path no longer runs along the dotted
-constraint circles: it stays 44–84 mm farther out (flown radius 1.56 / 2.41 m at the crossings,
+constraint circles: it stays 44–82 mm farther out (flown radius 1.56 / 2.41 m at the crossings,
 7a: 1.65 / 2.35 m). The green curves are the
 predictions of the solve that comes closest to each pillar.
 
@@ -148,7 +149,7 @@ predictions of the solve that comes closest to each pillar.
 
 The gap never reaches $\delta$. It approaches its minimum smoothly, without the flat contact
 phase of 7a, because $h_j$ may only decay geometrically. P2, the pillar passed on the outside of the
-helix, comes closest (94 mm). P1 and P3 keep about 133 mm. The slack stays below $10^{-5}$ m².
+helix, comes closest (94 mm). P1 and P3 keep about 131 mm. The slack stays at solver tolerance.
 
 ### 4.3 Tracking error
 
@@ -169,7 +170,7 @@ here the horizon, not γ, still sets the start at $\gamma = 0.2$. The attitude e
 
 ![inputs](../results/stage7b_obst_dcbf/inputs.png)
 
-The states look like those of 7a with wider swerves. The thrust commands reach down to 0.4 N in
+The states look like those of 7a with wider swerves. The thrust commands reach down to 1.0 N in
 the hardest part of the swerves (7a: 2.1 N), but never hit a limit.
 
 ## 5. Effect of $\gamma$ (`--sweep`)
@@ -178,30 +179,29 @@ the hardest part of the swerves (7a: 2.1 N), but never hit a limit.
 
 | $\gamma$ | min gap [mm] | max slack [m²] | avoidance starts before P1 [s] | $\lVert p - p_r \rVert$ RMS / max [mm] | max $\lvert\omega\rvert$ [rad/s] | samples at the rate bound | max tilt |
 |---|---|---|---|---|---|---|---|
-| 1 (≙ 7a) | 50.0 | $4 \cdot 10^{-13}$ | 0.90 | 176 / 351 | 1.08 | 0 % | 26.7° |
-| 0.5 | 52.7 | $3 \cdot 10^{-13}$ | 0.95 | 181 / 367 | 1.24 | 0 % | 26.9° |
-| 0.2 | 94.1 | $8 \cdot 10^{-6}$ | 0.90 | 217 / 449 | 1.73 | 4.1 % | 26.8° |
-| 0.1 | 229.3 | $3 \cdot 10^{-13}$ | 1.50 | 346 / 741 | 1.72 | 5.0 % | 31.5° |
-| 0.05 | 474.0 | $2 \cdot 10^{-3}$ | 3.35 | 854 / 1736 | 2.08 | 21.0 % | 34.8° |
+| 1 (≙ 7a) | 49.9 | $9 \cdot 10^{-13}$ | 0.90 | 176 / 351 | 1.09 | 0 % | 26.9° |
+| 0.5 | 53.4 | $9 \cdot 10^{-13}$ | 0.95 | 181 / 367 | 1.23 | 0 % | 27.1° |
+| 0.2 | 94.2 | $8 \cdot 10^{-13}$ | 0.90 | 217 / 448 | 1.80 | 6.3 % | 26.7° |
+| 0.1 | 230.8 | $3 \cdot 10^{-13}$ | 1.45 | 349 / 740 | 1.70 | 5.7 % | 31.0° |
+| 0.05 | 482.5 | $6 \cdot 10^{-5}$ | 3.35 | 838 / 1699 | 1.74 | 17.7 % | 34.1° |
 
-All runs: 0 failed solves, MPC 11–12 ms per call on average. With the rotor torque in model and
-plant, $\gamma \ge 0.1$ gives the same flight to the printed digits; only the hardest case,
-$\gamma = 0.05$, changes (before: 500 mm, max $\lvert\omega\rvert$ 1.96 rad/s, 19.4 % at the bound).
-Its peak rate now exceeds the 2 rad/s envelope of the Stage 4b certificate, which only matters
-with the MHE in the loop. On the 13-state model (tag `stage7`)
+All runs: 0 failed solves, MPC 13–16 ms per call on average (16.5 ms at $\gamma = 0.05$). With the rotor torque in model and
+plant and the exact speed loop with AS-RTI in the OCP, the hardest case, $\gamma = 0.05$, stays
+inside the 2 rad/s envelope of the Stage 4b certificate (1.74 rad/s; with the first-order thrust
+lag and plain RTI it reached 2.08 rad/s). On the 13-state model (tag `stage7`)
 the same sweep gave min gaps of 50 / 53 / 85 / 211 / 359 mm and 1.5 / 0 / 4.4 / 16.6 / 36 % of the
 samples at its 1.8 rad/s bound.
 
 ![gamma sweep](../results/stage7b_obst_dcbf/gamma_sweep.png)
 
 - **Farther — as designed; earlier only for small $\gamma$.** The smaller $\gamma$, the larger the
-  gap: 50 → 53 → 94 → 229 → 474 mm. The avoidance starts earlier only below $\gamma = 0.2$
-  (1.5 s at $\gamma = 0.1$, 3.4 s at $\gamma = 0.05$); down to $\gamma = 0.2$ the 1 s horizon still sets
+  gap: 50 → 53 → 94 → 231 → 483 mm. The avoidance starts earlier only below $\gamma = 0.2$
+  (1.45 s at $\gamma = 0.1$, 3.35 s at $\gamma = 0.05$); down to $\gamma = 0.2$ the 1 s horizon still sets
   the start, because the activation distance $2 v T_s / \gamma \le 1$ m is not longer than the horizon.
 - **Not gentler on the motor model.** The 7a flight ($\gamma = 1$) is already gentle here: body
-  rates up to 1.08 rad/s, never at the 1.7 rad/s bound. Every smaller $\gamma$ needs *more* rate,
-  because the swerve gets wider: 1.24 rad/s at $\gamma = 0.5$, the bound in 4–5 % of the samples at
-  $\gamma = 0.2$ and 0.1, in 21 % at $\gamma = 0.05$, with tilts up to 35°. On the 13-state model,
+  rates up to 1.09 rad/s, never at the 1.7 rad/s bound. Every smaller $\gamma$ needs *more* rate,
+  because the swerve gets wider: 1.23 rad/s at $\gamma = 0.5$, the bound in 6 % of the samples at
+  $\gamma = 0.2$ and 0.1, in 18 % at $\gamma = 0.05$, with tilts up to 34°. On the 13-state model,
   where the 7a swerve itself was abrupt, $\gamma = 0.5$ was the softest setting; that effect is gone.
 - **Small $\gamma$ is conservative in this scene.** At $\gamma = 0.05$ the activation distance is
   4 m, the diameter of the helix: the condition binds for all three pillars most of the time, the

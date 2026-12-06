@@ -3,8 +3,8 @@ ocp_config_qih.py — Stage 2a QIH-NMPC Solver
 ============================================
 Stage 2a:  Complete Quasi-Infinite Horizon NMPC
 
-Implements QIH-NMPC on the motor-dynamics model (state [x; f], input f_cmd)
-with:
+Implements QIH-NMPC on the motor-dynamics model (rotor-speed coordinates, cost and
+terminal set in thrust units [x; f], f_cmd — core.rotor_mpc) with:
     - Terminal cost W_e = P_lyap   (from the modified Lyapunov equation)
     - Terminal constraint:  Δx_N^T P Δx_N <= alpha   (Δx without qw)
       implemented as a SOFT constraint to avoid hard infeasibility.
@@ -41,7 +41,8 @@ import casadi as ca
 from scipy.linalg import block_diag
 from acados_template import AcadosOcp, AcadosOcpSolver
 
-from core.quadrotor_model               import create_thrust_lag_model, f_hover, F_MIN, F_MAX, NXM, NU
+from core.quadrotor_model               import create_rotor_mpc_model, f_hover, NXM, NU
+from core.rotor_mpc                     import thrust_view, NU_MIN, NU_MAX, RotorMpcSolver, configure_solver
 from core.codegen                       import build_path
 from stage1_basic.ocp_config_basic      import Q, Q_F, R_CMD
 from stage2_terminal.compute_qih_params import compute_qih_offline_parameters
@@ -94,7 +95,8 @@ def create_solver(x_ref:     np.ndarray,
     Returns:
         AcadosOcpSolver ready for the simulation loop
     """
-    model = create_thrust_lag_model()
+    model = create_rotor_mpc_model()
+    x_f, u_f = thrust_view(model.x, model.u)
     ocp   = AcadosOcp()
     ocp.model = model
 
@@ -109,8 +111,8 @@ def create_solver(x_ref:     np.ndarray,
     ocp.cost.cost_type   = 'NONLINEAR_LS'
     ocp.cost.cost_type_e = 'NONLINEAR_LS'
 
-    ocp.model.cost_y_expr   = ca.vertcat(model.x, model.u)   # (21,)
-    ocp.model.cost_y_expr_e = model.x                        # (17,)
+    ocp.model.cost_y_expr   = ca.vertcat(x_f, u_f)           # (21,)
+    ocp.model.cost_y_expr_e = x_f                            # (17,)
 
     ocp.cost.W   = block_diag(Q, Q_F, R_CMD)   # (21×21) stage — Stage 1's
     ocp.cost.W_e = P_qih                       # (17×17) terminal — Lyapunov P
@@ -120,8 +122,8 @@ def create_solver(x_ref:     np.ndarray,
 
     # ── Input Constraints (hard) ────────────────────────────────
     ocp.constraints.x0    = np.zeros(NXM)              # set at runtime
-    ocp.constraints.lbu   = np.full(NU, F_MIN)
-    ocp.constraints.ubu   = np.full(NU, F_MAX)
+    ocp.constraints.lbu   = NU_MIN
+    ocp.constraints.ubu   = NU_MAX
     ocp.constraints.idxbu = np.arange(NU)
 
     # ── Terminal Constraint: Δx_N^T P_set Δx_N <= alpha (soft) ──
@@ -132,7 +134,7 @@ def create_solver(x_ref:     np.ndarray,
     #   P_set and x_ref are baked in as numbers at compile time; a runtime
     #   reference change would need them as acados parameters.
     #
-    x_dev = model.x - xf_ref                                 # CasADi symbolic (17,)
+    x_dev = x_f - xf_ref                                     # CasADi symbolic (17,)
     ocp.model.con_h_expr_e = ca.mtimes([x_dev.T, ca.DM(P_set), x_dev])
 
     ocp.constraints.lh_e = np.array([0.0])
@@ -158,7 +160,7 @@ def create_solver(x_ref:     np.ndarray,
     # ── Solver Options ──────────────────────────────────────────
     ocp.solver_options.N_horizon       = N
     ocp.solver_options.tf              = T_horizon
-    ocp.solver_options.nlp_solver_type = 'SQP_RTI'
+    configure_solver(ocp)                   # SQP_RTI, advanced-step level D (core.rotor_mpc)
     ocp.solver_options.integrator_type = 'ERK'
     ocp.solver_options.sim_method_num_stages = 4       # ERK4
     ocp.solver_options.sim_method_num_steps  = 2       # τ_m < Ts (see ocp_config_basic)
@@ -167,4 +169,4 @@ def create_solver(x_ref:     np.ndarray,
     ocp.solver_options.print_level     = 0
 
     ocp.code_export_directory = build_path('c_generated_code')
-    return AcadosOcpSolver(ocp, json_file=build_path(f'{ocp.model.name}_qih_ocp.json'))
+    return RotorMpcSolver(AcadosOcpSolver(ocp, json_file=build_path(f'{ocp.model.name}_qih_ocp.json')))

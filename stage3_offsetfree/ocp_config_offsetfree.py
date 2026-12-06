@@ -1,8 +1,9 @@
 """
 ocp_config_offsetfree.py — Stage 3 Offset-Free NMPC Solver (Motor Dynamics)
 ===========================================================================
-Creates the acados OCP solver on the disturbance-parameterized thrust-lag
-model: state [x (13); f (4)], input f_cmd (4), parameter p = d̂ (6).
+Creates the acados OCP solver on the disturbance-parameterized motor model
+in rotor-speed coordinates: state [x (13); Ω (4)], input ν = Ω_cmd (4),
+parameter p = d̂ (6); cost and interface in thrust units (core.rotor_mpc).
 
 Key difference from Stage 2b (ocp_config_dare.py):
     The prediction model includes disturbance forces/torques as runtime
@@ -15,10 +16,10 @@ Key difference from Stage 2b (ocp_config_dare.py):
         Offset-free MPC:  min || f(x,u,d̂) - ref || → compensates d̂ → zero offset
 
 Architecture:
-    Model:     create_thrust_lag_disturbance_model()  →  model.p = d (6 params)
+    Model:     create_rotor_mpc_model(disturbance=True)  →  model.p = d (6 params)
     Terminal:  P from the Ts-scaled 16-state DARE (same as Stage 2b)
     Cost:      NONLINEAR_LS ||[x; f; f_cmd] - [x_s; f_s; f_s]||²_W   (Stage 1 weights)
-    Solver:    SQP_RTI + ERK4 (2 steps per interval, τ_m < Ts)
+    Solver:    AS-RTI level D (core.rotor_mpc) + ERK4 (2 steps per interval, τ_m < Ts)
 
 Runtime usage:
     x_s, f_s = compute_ss_target(x_ref, d_hat, f_min=F_MIN)
@@ -34,10 +35,8 @@ import casadi as ca
 from scipy.linalg import block_diag
 from acados_template import AcadosOcp, AcadosOcpSolver
 
-from core.quadrotor_model import (
-    create_thrust_lag_disturbance_model,
-    f_hover, F_MIN, F_MAX, NXM, NU, ND,
-)
+from core.quadrotor_model import create_rotor_mpc_model, f_hover, NXM, NU, ND
+from core.rotor_mpc       import thrust_view, NU_MIN, NU_MAX, RotorMpcSolver, configure_solver
 from core.terminal_cost import compute_thrust_lag_dare_terminal_cost
 from core.codegen import build_path
 from stage1_basic.ocp_config_basic import Q, Q_F, R_CMD
@@ -109,7 +108,8 @@ def create_solver(x_ref:     np.ndarray,
     Parameters:
         p = d̂ = [d_fx, d_fy, d_fz, d_tx, d_ty, d_tz] at every node k = 0..N
     """
-    model = create_thrust_lag_disturbance_model()
+    model = create_rotor_mpc_model(disturbance=True)
+    x_f, u_f = thrust_view(model.x, model.u)
     ocp   = AcadosOcp()
     ocp.model = model
 
@@ -120,8 +120,8 @@ def create_solver(x_ref:     np.ndarray,
     ocp.cost.cost_type   = 'NONLINEAR_LS'
     ocp.cost.cost_type_e = 'NONLINEAR_LS'
 
-    ocp.model.cost_y_expr   = ca.vertcat(model.x, model.u)   # (21,)
-    ocp.model.cost_y_expr_e = model.x                        # (17,)
+    ocp.model.cost_y_expr   = ca.vertcat(x_f, u_f)           # (21,)
+    ocp.model.cost_y_expr_e = x_f                            # (17,)
 
     # Terminal cost: DARE at level hover with Ts-scaled weights (Stage 2b).
     # d does not enter the DARE; at a tilted equilibrium the hover P is a
@@ -137,8 +137,8 @@ def create_solver(x_ref:     np.ndarray,
     # ── Constraints ─────────────────────────────────────────────
     ocp.constraints.x0 = np.zeros(NXM)
 
-    ocp.constraints.lbu   = np.full(NU, F_MIN)
-    ocp.constraints.ubu   = np.full(NU, F_MAX)
+    ocp.constraints.lbu   = NU_MIN
+    ocp.constraints.ubu   = NU_MAX
     ocp.constraints.idxbu = np.arange(NU)
 
     if omega_max is not None:
@@ -150,7 +150,7 @@ def create_solver(x_ref:     np.ndarray,
     # ── Solver options ──────────────────────────────────────────
     ocp.solver_options.N_horizon       = N
     ocp.solver_options.tf              = T_horizon
-    ocp.solver_options.nlp_solver_type = 'SQP_RTI'
+    configure_solver(ocp)                   # SQP_RTI, advanced-step level D (core.rotor_mpc)
     ocp.solver_options.integrator_type = 'ERK'
     ocp.solver_options.sim_method_num_stages = 4       # ERK4
     ocp.solver_options.sim_method_num_steps  = 2       # τ_m < Ts (see ocp_config_basic)
@@ -159,7 +159,7 @@ def create_solver(x_ref:     np.ndarray,
     ocp.solver_options.print_level     = 0
 
     ocp.code_export_directory = build_path('c_generated_code')
-    return AcadosOcpSolver(ocp, json_file=build_path(f'{ocp.model.name}_ocp.json'))
+    return RotorMpcSolver(AcadosOcpSolver(ocp, json_file=build_path(f'{ocp.model.name}_ocp.json')))
 
 
 # ─────────────────────────────────────────────────────────────────

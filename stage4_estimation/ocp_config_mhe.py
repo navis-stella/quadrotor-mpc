@@ -1,21 +1,23 @@
 """
 ocp_config_mhe.py — Stage 4b Lyapunov MHE: OCP + δ-IOSS Certificate I/O
 =======================================================================
-acados OCP of the Moving Horizon Estimator for the augmented state — the
-same z = [x; f; d] as the Stage 4a EKF, so the two estimators differ only
-in how they solve the estimation problem. The runtime wrapper (buffers,
-growing horizon, warm start) is state_est_mhe.py.
+acados OCP of the Moving Horizon Estimator for the augmented state. The
+physics are those of the Stage 4a EKF (the plant's exact speed loop), but in
+rotor-speed coordinates z = [x; Ω; d] like the MPC (core/rotor_mpc): the lag
+is linear there, and the certificate can bound the rest. The runtime wrapper
+(buffers, growing horizon, warm start, f ↔ Ω at the interface) is
+state_est_mhe.py.
 
 Conventions (motor-dynamics model)
 ──────────────────────────────────
-Estimated state (NZM = 23):         z = [ p(3), v(3), q(4), ω(3), f(4), d(6) ]
+Estimated state (NZM = 23):         z = [ p(3), v(3), q(4), ω(3), Ω(4), d(6) ]
 Process noise (NZM = 23):           w — additive on every derivative of z,
                                     the decision variable (acados model.u)
-Known input (NU = 4):               u = f_cmd = [ f1, f2, f3, f4 ]_cmd
+Known input (NU = 4):               ν = Ω_cmd = √(f_cmd / k_f)  rotor-speed commands
                                     → acados PARAMETER (model.p), because
                                       model.u is taken by w
-Measurement (NY = 10):              y = [ p(3), q(4), ω(3) ]   (f not measured)
-Model:                              quadrotor_model.create_thrust_lag_mhe_model()
+Measurement (NY = 10):              y = [ p(3), q(4), ω(3) ]   (Ω not measured)
+Model:                              quadrotor_model.create_rotor_mhe_model()
 
 
 Design order (Theorem 1/2 of Schiller & Müller, 2024) — one decay symbol, λ
@@ -51,11 +53,11 @@ Cost — the CT cost (9) of Schiller & Müller (2024) on the acados grid
             optimum is w = 0 there and they do not bias the estimate.
 
 State constraint (8c): the estimated trajectory must stay in the set X on
-which the certificate holds → hard box |ω| ≤ ω_max on every node, and on
-the motor model F_MIN ≤ f̂ᵢ ≤ F_MAX (the certified T_total range). Only
-sensible when the TRUE state stays inside too — the MPC keeps
-|ω| ≤ 0.9·ω_max (ocp_config_offsetfree.add_soft_omega_box), the rotors
-stay in [F_MIN, F_MAX] physically.
+which the certificate holds → hard box |ω| ≤ ω_max on every node, and
+Ω_MIN ≤ Ω̂ᵢ ≤ Ω_MAX (= F_MIN ≤ f̂ᵢ ≤ F_MAX). Only sensible when the TRUE
+state stays inside too — the MPC keeps |ω| ≤ 0.85·ω_max
+(ocp_config_offsetfree.add_soft_omega_box), the rotors stay in
+[Ω_MIN, Ω_MAX] physically.
 (‖q‖ ≤ r_max is covered in practice by the soft ‖q‖² = 1 constraint.)
 
 Integrator: ERK4 with 2 steps per interval on the motor model (τ_m < Ts),
@@ -75,10 +77,10 @@ from casadi import SX, vertcat, mtimes, power, fabs, sumsqr
 from acados_template import AcadosOcp, AcadosOcpSolver
 
 from core.quadrotor_model import (
-    create_thrust_lag_mhe_model,
+    create_rotor_mhe_model,
     measurement_expr,
     quat_error_casadi,
-    F_MIN, F_MAX, NX, NXM, NU, NY, NZM,
+    OMEGA_ROTOR_MIN, OMEGA_ROTOR_MAX, NX, NXM, NU, NY, NZM,
 )
 from core.codegen import build_path
 
@@ -99,7 +101,7 @@ N_RK4 = 2                        # RK4 steps per Ts (τ_m < Ts), as the MPC and 
 #    lam          decay per SECOND, λ = e^{−κ}   (the design input)
 #    kappa        decay rate [1/s],  κ = −ln λ
 #    T_hor_min    minimum horizon (17):  T > ln4/κ
-#    omega_max, T_range, r_max    certified envelope X × U (motor: T_range on Σf̂)
+#    omega_max, rotor_range, r_max   certified envelope X (rotor-speed box)
 #    pool_max_eig, spot_max_eig, active_quats                  (provenance)
 #
 #  The horizon and the grid quantities (N, T_hor, N_min, ρ) are derived for
@@ -147,6 +149,8 @@ def load_mhe_params(path:           str   = MHE_PARAMS_PATH,
         cert[k] = float(cert[k])
 
     # Guards against a stale file from a different model
+    assert 'rotor_range' in cert, \
+        f'{path} is a thrust-coordinate certificate — rerun detectability_check.py'
     assert cert['P'].shape == (NZM, NZM), \
         f"P shape {cert['P'].shape} — not a motor-model certificate (stale file?)"
     assert cert['Q'].shape == (NZM, NZM), f"Q shape {cert['Q'].shape}"
@@ -175,7 +179,7 @@ def load_mhe_params(path:           str   = MHE_PARAMS_PATH,
 # =============================================================================
 #    p = [ t_age(1), a_arr(1), m_meas(1), z_prior(nz), y_meas(NY), u(NU) ]
 #      = 3 + 23 + 10 + 4 = 40
-#    u = thrust command — the known input.
+#    u = ν, the rotor-speed command — the known input.
 #  export_drone_mhe_solver builds the symbols in this order, pack_mhe_param
 #  fills them — keep the two next to each other.
 def n_param(nz: int) -> int:
@@ -187,7 +191,7 @@ def pack_mhe_param(t_age:   float,
                    m_meas:  float,
                    z_prior: np.ndarray,
                    y_meas:  np.ndarray,
-                   u_rotor: np.ndarray) -> np.ndarray:
+                   u_rotor: np.ndarray) -> np.ndarray:  # u_rotor = ν (4)
     """Numeric per-node parameter vector (N_PARAM,) for mhe_solver.set(i, 'p', …)."""
     return np.concatenate([[float(t_age), float(a_arr), float(m_meas)],
                            z_prior, y_meas, u_rotor])
@@ -217,11 +221,11 @@ def export_drone_mhe_solver(ts:        float,
     R         : (NY, NY) CT measurement supply rate     (as is — acados scales by ts)
     Q         : (nz, nz) CT process-noise supply rate   (as is — acados scales by ts)
     omega_max : certified |ωᵢ| bound → hard box on every node, None = no box
-                plus F_MIN ≤ f̂ᵢ ≤ F_MAX, the certified thrust range
+                plus Ω_MIN ≤ Ω̂ᵢ ≤ Ω_MAX, the certified rotor-speed box
     hessian_approx: 'GAUSS_NEWTON' (default). acados always evaluates the EXACT Hessian of an EXTERNAL cost;
                 GAUSS_NEWTON only drops the second-order terms of the dynamics.
-                On the motor model those contain the bilinear R(q)·f (thrust
-                states pushing along the body axis) and make the exact
+                On the motor model those contain R(q)·k_f Ω² (rotor
+                thrust pushing along the body axis) and make the exact
                 Lagrangian Hessian indefinite: with EXACT, HPIPM stopped with
                 ACADOS_MINSTEP in 16 of 200 solves of the Stage 4b run, the
                 estimate went stale and the loop diverged.
@@ -233,9 +237,9 @@ def export_drone_mhe_solver(ts:        float,
     constants. Promote them to acados parameters if online tuning is needed.
     """
     # ── dynamic + observation model (from quadrotor_model) ───────────
-    #    z(nz), u = w(nz), p = known input(4)
+    #    z(nz), u = w(nz), p = known input ν (4)
     nz    = NZM
-    model = create_thrust_lag_mhe_model()
+    model = create_rotor_mhe_model()
 
     ocp        = AcadosOcp()
     ocp.model  = model
@@ -243,7 +247,7 @@ def export_drone_mhe_solver(ts:        float,
 
     z       = model.x
     w       = model.u
-    u_rotor = model.p                      # rotor thrusts (augmented below)
+    u_rotor = model.p                      # rotor-speed commands ν (augmented below)
 
     y_pred = measurement_expr(z)           # 10-vector expression, y = [p; q; ω]
 
@@ -255,12 +259,12 @@ def export_drone_mhe_solver(ts:        float,
     y_meas  = SX.sym('y_meas',  NY)        # per-stage measurement
 
     # ── state-error with the quaternion trick ───────────────────────────
-    #    p, v, ω, (f,) d : direct subtraction
+    #    p, v, ω, Ω, d   : direct subtraction
     #    q               : |q ⊗ q_prior⁻¹| − [1,0,0,0]
     err_q = fabs(quat_error_casadi(z[6:10], z_prior[6:10])) - vertcat(1, 0, 0, 0)
     state_error = vertcat(z[0:6]  - z_prior[0:6],              # p, v
                           err_q,                                # q
-                          z[10:] - z_prior[10:])                # ω, (f,) d   → nz
+                          z[10:] - z_prior[10:])                # ω, Ω, d   → nz
 
     # ── measurement-error with the quaternion trick ─────────────────────
     err_yq = fabs(quat_error_casadi(y_pred[3:7], y_meas[3:7])) - vertcat(1, 0, 0, 0)
@@ -313,16 +317,15 @@ def export_drone_mhe_solver(ts:        float,
     ocp.cost.Zl_e = soft;  ocp.cost.Zu_e = soft;  ocp.cost.zl_e = zero;  ocp.cost.zu_e = zero
 
     # ── (8c): estimated trajectory inside the certified set ─────────────
-    #    |ωᵢ| ≤ ω_max, and on the motor model F_MIN ≤ f̂ᵢ ≤ F_MAX (the certified
-    #    Σf range). Always feasible — w_ω, w_f can bend any trajectory back
-    #    into the box.
+    #    |ωᵢ| ≤ ω_max and Ω_MIN ≤ Ω̂ᵢ ≤ Ω_MAX (the certified rotor-speed box).
+    #    Always feasible — w_ω, w_Ω can bend any trajectory back into the box.
     if omega_max is not None:
         idx_box = np.arange(10, 13)
         lb_box  = np.full(3, -omega_max)
         ub_box  = np.full(3, +omega_max)
         idx_box = np.concatenate([idx_box, np.arange(NX, NXM)])
-        lb_box  = np.concatenate([lb_box, np.full(NU, F_MIN)])
-        ub_box  = np.concatenate([ub_box, np.full(NU, F_MAX)])
+        lb_box  = np.concatenate([lb_box, np.full(NU, OMEGA_ROTOR_MIN)])
+        ub_box  = np.concatenate([ub_box, np.full(NU, OMEGA_ROTOR_MAX)])
 
         ocp.constraints.idxbx_0 = idx_box                     # no x0 — node 0 is free
         ocp.constraints.lbx_0   = lb_box

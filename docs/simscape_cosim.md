@@ -66,7 +66,8 @@ $`[x;\; k_f\,\Omega^2]`$ from `x_true`.
   $`F_{\max}`$, z sag 5 cm). The yaw-rate gap matched $`J_R \sum_i s_i \Delta\dot\Omega_i / I_{zz}`$
   to 1e-3.
 * With the rotor torque, the step settles at the target. The trajectory stays
-  within 1.0 cm of the Python run.
+  within 1.4 cm of the Python run (largest gap at t = 0.55 s), and both end on the
+  target.
 
 ![Stage 1 on the Simscape plant](../results/cosim/stage1/states.png)
 
@@ -86,12 +87,12 @@ noise realization differs as well.
 
 | | Python EKF | Simscape EKF | Python MHE | Simscape MHE |
 |---|---:|---:|---:|---:|
-| ‖Δp‖ steady state (last 5 s) [mm] | 10.3 | 10.2 | 6.7 | 8.6 |
-| ‖v̂ − v‖ steady state [mm/s] | 50.3 | 46.6 | 11.0 | 11.8 |
-| ‖d̂_f − d_f‖ steady state [N] | 0.144 | 0.131 | 0.0082 | 0.0076 |
-| max \|ω\| true [rad/s] | 1.97 | 1.81 | 1.97 | **2.23** |
-| max ‖p_sim − p_py‖ (transient) [mm] | — | 396 (t = 1.05 s) | — | 60 (t = 0.65 s) |
-| ‖p_sim − p_py‖ at t = 10 s [mm] | — | 12.5 | — | 12.1 |
+| ‖Δp‖ steady state (last 5 s) [mm] | 10.4 | 10.1 | 6.8 | 8.8 |
+| ‖v̂ − v‖ steady state [mm/s] | 50.2 | 46.5 | 11.0 | 11.9 |
+| ‖d̂_f − d_f‖ steady state [N] | 0.139 | 0.128 | 0.0078 | 0.0072 |
+| max \|ω\| true [rad/s] | 1.72 | 1.80 | 1.74 | 1.81 |
+| max ‖p_sim − p_py‖ (transient) [mm] | — | 314 (t = 0.95 s) | — | 46 (t = 1.20 s) |
+| ‖p_sim − p_py‖ at t = 10 s [mm] | — | 12.6 | — | 12.2 |
 
 ![MHE: Python plant vs Simscape plant](../results/cosim/stage4/mhe_python_vs_simscape.png)
 
@@ -101,37 +102,40 @@ noise realization differs as well.
 as on the Python plant. Position error, velocity error and disturbance error all match
 the Python numbers to within the noise. The mismatch between the Simscape plant and
 the estimator model is small enough that $`\hat d`$ absorbs it without visible bias. The
-MHE's disturbance estimate is still 17× better than the EKF's, as in
+MHE's disturbance estimate is still 18× better than the EKF's, as in
 [stage4b_mhe.md](stage4b_mhe.md).
 
-**The transient depends on the noise realization, not on the plant.** The EKF trajectories
-differ by up to 396 mm during the climb: the Python run overshoots to
-$`p_x = 2.18`$ m, while the Simscape run arrives 0.3 s later without overshoot. During the
-first 0.5 s the EKF's $`\hat d`$ swings by more than 1 N (at t = 0.3 s:
-$`\hat d_{f,x}`$ = −0.64 N in Python, +1.73 N in Simscape). The aggressive MPC follows
-that swing. A Python-only run with sensor seed 43 instead of 42 differs from the
-seed-42 run by 310 mm at the same time. So the Simscape gap is of the size of a noise
-realization change. The MHE transient is much less sensitive (seed change 32 mm,
-Simscape 60 mm).
+**The EKF transient is sensitive.** The EKF trajectories differ by up to 314 mm during
+the climb: the Python run overshoots to $`p_x = 2.07`$ m, while the Simscape run arrives
+without overshoot. During the first 0.5 s the EKF's $`\hat d`$ swings by more than 1 N
+(at t = 0.3 s: $`\hat d_{f,x}`$ = −0.64 N in Python, +1.74 N in Simscape, +0.39 N in a
+Python run with sensor seed 43), and the aggressive MPC follows that swing. The seed-43
+run differs from the seed-42 run by 104 mm, so a single seed pair does not separate the
+effect of the plant from that of the noise. The MHE transient is much less sensitive
+(seed change 25 mm, Simscape 46 mm); its $`\hat d_{f,x}`$ stays within 0.02 N of zero
+at t = 0.3 s in all three runs.
 
 **Body-rate envelope.** The MHE certificate holds for $`\lvert\omega_i\rvert \le 2`$ rad/s.
-The MPC keeps a soft margin, $`0.85\cdot\omega_{\max}`$, tuned on the Python run with
-seed 42. On the Simscape plant the climb reaches $`\lvert q\rvert = 2.23`$ rad/s at
-t = 0.45 s, for one sample. The MHE's hard bound clips its estimate to −2.00 there,
-while the true rate is −2.23. The run recovers and converges. Still, the margin is not
-robust: the Python EKF run with seed 43 also reaches 2.45 rad/s. Plant mismatch is not
-the only cause; the overshoot depends on the start-up transient of $`\hat d`$.
+The MPC keeps a soft margin, $`0.85\cdot\omega_{\max}`$. On the Simscape plant the true
+rate peaks at 1.80 rad/s (EKF) and 1.81 rad/s (MHE), slightly above the Python runs
+(1.72 / 1.74) and inside the envelope. Over 20 sensor seeds on the Python plant the
+peaks lie in 1.72–1.83 rad/s (EKF) and 1.73–1.79 rad/s (MHE)
+([Stage 4b](stage4b_mhe.md#8-limitations-and-open-points)). An earlier version, with the
+first-order thrust lag in the models and plain RTI, reached 2.23 rad/s here (the MHE's
+hard bound clipped its estimate to 2.00) and 2.45 rad/s in a Python EKF run with seed 43.
 
 **Computation time is not comparable here.** While MATLAB runs on the same machine
 (blocking TCP read in `CosimIO`, Simscape solver between the exchanges), every Python
-solve takes 3–4.5× longer:
+solve takes 2–3× longer:
 
 | | Python run | co-simulation |
 |---|---:|---:|
-| EKF mean | 0.62 ms | 1.61 ms |
-| MHE mean | 14.8 ms | 67.6 ms |
-| MHE p99 | 24.7 ms | 177 ms |
-| MPC mean | 2.0–2.8 ms | 6.2–6.4 ms |
+| EKF mean | 0.37 ms | 1.05 ms |
+| MHE mean | 15.3 ms | 36.1 ms |
+| MHE p99 | 23.5 ms | 63.0 ms |
+| MPC mean | 3.9–4.3 ms | 9.0–9.7 ms |
+
+In the co-simulation the MHE exceeds 50 ms in 9 % of the steps.
 
 The lock step does not let the plant advance while Python computes. These times
 therefore do not change the closed loop, but they say nothing about real-time

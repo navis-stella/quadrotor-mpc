@@ -193,7 +193,6 @@ def horizon_xu(ref_gen, t0: float, N: int, dt: float, d_hat=None):
 # ─────────────────────────────────────────────────────────────────
 H_DIFF   = 1e-4    # [s] step of the central difference for the thrust rate
 N_GYRO   = 3       # fixed-point iterations for the gyroscopic torque (contracts by ~1e-3)
-N_NEWTON = 4       # Newton steps for the yaw-differential rate ċ (quadratic from a close start)
 EPS_C    = 1e-6    # [N] step of the central difference for ∂f/∂c
 _M_INV   = np.linalg.inv(qm.MIXER)
 
@@ -222,20 +221,13 @@ def _thrusts(wrench, w, c):
 
 def _yaw_rate_eq(f, f_dot0, df_dc, c, tau_z):
     """ċ from the yaw row of the MPC model on the reference,
-        c_tau·c + J_R Σ sᵢ Ω̇ᵢ = τ_z,   Ω̇ᵢ = (√((fᵢ + τ_m ḟᵢ)/k_f) − √(fᵢ/k_f)) / τ_m,
+        c_tau·c + J_R Σ sᵢ Ω̇ᵢ = τ_z,   Ω̇ᵢ = ḟᵢ / (2 k_f Ωᵢ)   (ḟ = 2 k_f Ω Ω̇),
     where ḟ = ḟ⁰ + (∂f/∂c)·ċ (ḟ⁰: thrust rate at fixed c; ∂f/∂c ≈ s/4, since
-    MIXER⁻¹ e₄ c_tau = s/4, up to the gyroscopic term). Monotone in ċ → Newton.
+    MIXER⁻¹ e₄ c_tau = s/4, up to the gyroscopic term). Linear in ċ.
     Batched: f, f_dot0, df_dc (…, 4); c, tau_z (…)."""
-    om  = _rotor_speed(f)
-    rhs = (tau_z - qm.c_tau * c) * qm.TAU_MOTOR / qm.J_ROTOR       # Σ sᵢ(Ω_cmd,i − Ωᵢ)
-    cd  = rhs * 2.0 * np.sqrt(qm.K_F * np.maximum(f.mean(-1), qm.F_SQRT_FLOOR)) / qm.TAU_MOTOR
-    for _ in range(N_NEWTON):
-        arg = f + qm.TAU_MOTOR * (f_dot0 + df_dc * cd[..., None])
-        g   = (_rotor_speed(arg) - om) @ qm.SPIN - rhs
-        dg  = np.sum(qm.SPIN * df_dc * qm.TAU_MOTOR
-                     / (2.0 * np.sqrt(qm.K_F * np.maximum(arg, qm.F_SQRT_FLOOR))), axis=-1)
-        cd  = cd - g / dg
-    return cd
+    g   = qm.J_ROTOR / (2.0 * qm.K_F * _rotor_speed(f))           # J_R ∂Ω̇/∂ḟ per rotor
+    rhs = tau_z - qm.c_tau * c - np.sum(qm.SPIN * g * f_dot0, axis=-1)
+    return rhs / np.sum(qm.SPIN * g * df_dc, axis=-1)
 
 
 def _f_and_rate(W, W_p, W_m, w, w_p, w_m, c):
@@ -258,10 +250,13 @@ def motor_horizon(ref_gen, t0: float, N: int, dt: float, d_hat=None,
     Reference of the thrust-lag model at the OCP stages t0 + k·dt, k = 0..N:
 
         X_r (N+1, 17) = [x_r; f_r]          f_r = the rotor THRUSTS
-        U_r (N+1, 4)  = f_cmd,r = f_r + τ_m·ḟ_r
+        U_r (N+1, 4)  = f_cmd,r = k_f (Ω_r + τ_m Ω̇_r)²,   Ω_r = √(f_r/k_f),
+                                  Ω̇_r = ḟ_r / (2 k_f Ω_r)
 
-    The thrust states lag the command, ḟ = (f_cmd − f)/τ_m, so the command
-    that makes the rotors produce f_r(t) leads it by τ_m·ḟ_r.
+    The thrust states follow the command through the speed loop,
+    Ω̇ = (√(f_cmd/k_f) − Ω)/τ_m with f = k_f Ω², so the speed command that makes
+    the rotors produce f_r(t) leads Ω_r by τ_m·Ω̇_r (to first order the thrust
+    command leads f_r by τ_m·ḟ_r).
 
     Rotor torque (quadrotor_model.rotor_torque). The MPC model adds
     τ_rot = J_R [H q, −H p, Σ sᵢΩ̇ᵢ] to the mixer torques. The x, y rows are
@@ -311,7 +306,8 @@ def motor_horizon(ref_gen, t0: float, N: int, dt: float, d_hat=None,
 
     F, Fd, _ = _f_and_rate(W[::2], W_p[::2], W_m[::2], w[::2], w_p[::2], w_m[::2], C)
     X_r = np.concatenate([out.x_r[::2], F], axis=-1)
-    U_r = F + qm.TAU_MOTOR * Fd
+    Om  = _rotor_speed(F)
+    U_r = qm.K_F * (Om + qm.TAU_MOTOR * Fd / (2.0 * qm.K_F * Om))**2
     return (X_r, U_r, C) if return_c else (X_r, U_r)
 
 
@@ -469,7 +465,7 @@ def self_test(ref_gen=None, verbose: bool = True) -> dict:
                 tau_max=np.max(np.abs(o.tau), axis=0), alpha_max=np.max(np.abs(o.alpha), axis=0))
     if verbose:
         print("flatness self-test passed")
-        print(f"  |w_r| max        : {np.round(om, 3)} rad/s   (MPC keeps |w| <= {0.9 * qm.OMEGA_MAX:.2f})")
+        print(f"  |w_r| max        : {np.round(om, 3)} rad/s   (MPC keeps |w| <= {0.85 * qm.OMEGA_MAX:.2f})")
         print(f"  |alpha_r| max    : {np.round(info['alpha_max'], 3)} rad/s^2")
         print(f"  |tau_r| max      : {np.round(info['tau_max'], 4)} N m")
         print(f"  rotor thrust u_r : [{info['u_min']:.3f}, {info['u_max']:.3f}] N   (limits [0, {qm.F_MAX:.3f}])")

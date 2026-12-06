@@ -12,7 +12,8 @@ https://doi.org/10.1109/TAC.2018.2798803 :
                   x(N) = x_a                         ← artificial, not r!
                   (x_a, u_a) = g(y_a),   y_a ∈ Y_s
 
-Quadrotor choices (motor-dynamics model: state [x; f], input f_cmd):
+Quadrotor choices (motor model, in rotor-speed coordinates [x; Ω], input
+ν = Ω_cmd; cost and interface in thrust units [x; f], f_cmd — core.rotor_mpc):
     y_a = p_a ∈ R³              hover position (yaw fixed at 0 for now)
     g(p_a)                      steady_state_map: hover at p_a, f_a = u_a = f_hover
     Z                           F_MIN ≤ f_cmd,i ≤ F_MAX,  ROOM_LB ≤ p ≤ ROOM_UB (walls)
@@ -23,7 +24,7 @@ Quadrotor choices (motor-dynamics model: state [x; f], input f_cmd):
 
 acados mapping:
     p_a is a decision variable shared by all nodes → state augmentation
-    x̃ = [x; f; p_a] with ṗ_a = 0 (create_tracking_model). Only [x; f] is
+    x̃ = [x; Ω; p_a] with ṗ_a = 0 (create_tracking_model). Only [x; Ω] is
     fixed at node 0 (idxbx_0 = 0..16), p_a is free there and copied to every node.
 
         L        NONLINEAR_LS stage cost on [x − x_a(p_a); f − f_a; f_cmd − u_a], yref = 0
@@ -36,7 +37,7 @@ acados mapping:
 
     Terminal equality on 16 of 17 states (IDX_TERM_EQ, qw left out — see
     quadrotor_model.py; including it would violate LICQ). The thrust states
-    are included: x_N is a steady state only with f_N = f_hover.
+    are included: x_N is a steady state only with f_N = f_hover (Ω_N = Ω_hover).
 
 Cost weighting note:
     acados scales stage costs by the step length Ts (cost_scaling default),
@@ -50,7 +51,8 @@ from scipy.linalg import block_diag
 from acados_template import AcadosOcp, AcadosOcpSolver
 
 from core.quadrotor_model import (create_tracking_model, steady_state_map,
-                                  F_MIN, F_MAX, NXM, NU, NA, NXA, IDX_TERM_EQ)
+                                  OMEGA_ROTOR_HOVER, NXM, NU, NA, NXA, IDX_TERM_EQ)
+from core.rotor_mpc       import thrust_view, NU_MIN, NU_MAX, RotorMpcSolver, configure_solver
 from core.codegen import build_path
 from stage1_basic.ocp_config_basic import Q, Q_F, R_CMD
 
@@ -84,7 +86,7 @@ def create_solver(N:          int   = 20,
     Args:
         N, T_horizon  horizon steps and duration [s]
         T_off         offset-cost weight T in V_o = ‖p_a − r‖²_T  (3×3)
-        nlp_solver    'SQP_RTI' (closed loop) or 'SQP' (iterated to convergence)
+        nlp_solver    'SQP_RTI' (closed loop, AS-RTI level D) or 'SQP' (iterated to convergence)
         tag           suffix for model name / export folder
 
     Returns:
@@ -96,7 +98,8 @@ def create_solver(N:          int   = 20,
     r = ca.SX.sym('r', NA)
     model.p = r                                       # external reference
 
-    x, p_a   = model.x[:NXM], model.x[NXM:]           # x = [body (13); thrusts (4)]
+    x_f, u_f = thrust_view(model.x[:NXM], model.u)   # [body (13); thrusts (4)], f_cmd
+    p_a      = model.x[NXM:]
     x_a, u_a = steady_state_map(p_a)                  # g(p_a): hover at p_a
 
     ocp = AcadosOcp()
@@ -105,7 +108,7 @@ def create_solver(N:          int   = 20,
 
     # ── Stage cost L(x − x_a, u − u_a) ─────────────────────────
     ocp.cost.cost_type    = 'NONLINEAR_LS'
-    ocp.model.cost_y_expr = ca.vertcat(x - x_a, model.u - u_a)   # [body; f; f_cmd]
+    ocp.model.cost_y_expr = ca.vertcat(x_f - x_a, u_f - u_a)       # [body; f; f_cmd]
     ocp.cost.W            = W_STAGE
     ocp.cost.yref         = np.zeros(NXM + NU)
 
@@ -116,14 +119,14 @@ def create_solver(N:          int   = 20,
     ocp.cost.yref_e         = np.zeros(NA)
 
     # ── Constraints ─────────────────────────────────────────────
-    # initial condition on [x; f] only — p_a stays free at node 0
+    # initial condition on [x; Ω] only — p_a stays free at node 0
     ocp.constraints.idxbx_0  = np.arange(NXM)
     ocp.constraints.lbx_0    = np.zeros(NXM)                         # runtime
     ocp.constraints.ubx_0    = np.zeros(NXM)
     ocp.constraints.idxbxe_0 = np.arange(NXM)
 
-    ocp.constraints.lbu   = np.full(NU, F_MIN)
-    ocp.constraints.ubu   = np.full(NU, F_MAX)
+    ocp.constraints.lbu   = NU_MIN
+    ocp.constraints.ubu   = NU_MAX
     ocp.constraints.idxbu = np.arange(NU)
 
     # room (part of Z)  +  Y_s on the artificial reference
@@ -135,16 +138,19 @@ def create_solver(N:          int   = 20,
     C_e = np.zeros((len(IDX_TERM_EQ), NXA))
     C_e[np.arange(len(IDX_TERM_EQ)), IDX_TERM_EQ] = 1.0
     C_e[0:3, NXM:NXM + NA] = -np.eye(NA)              # p_N − p_a = 0
-    ocp.constraints.C_e  = C_e                        # other rows: v, q_vec, ω = 0, f = f_hover
+    ocp.constraints.C_e  = C_e                        # other rows: v, q_vec, ω = 0, Ω = Ω_hover
     g_e = np.zeros(len(IDX_TERM_EQ))
-    g_e[-NU:] = u_a.full().ravel()                    # f_N = f_hover  (x_a's thrust part)
+    g_e[-NU:] = OMEGA_ROTOR_HOVER                     # f_N = f_hover, as Ω_N = Ω_hover (linear)
     ocp.constraints.lg_e = g_e
     ocp.constraints.ug_e = g_e
 
     # ── Solver Options ───────────────────────────────────────────
     ocp.solver_options.N_horizon       = N
     ocp.solver_options.tf              = T_horizon
-    ocp.solver_options.nlp_solver_type = nlp_solver
+    if nlp_solver == 'SQP_RTI':
+        configure_solver(ocp)               # advanced-step level D (core.rotor_mpc)
+    else:
+        ocp.solver_options.nlp_solver_type = nlp_solver
     ocp.solver_options.integrator_type = 'ERK'
     ocp.solver_options.sim_method_num_stages = 4
     ocp.solver_options.sim_method_num_steps  = 2       # τ_m < Ts (see ocp_config_basic)
@@ -155,8 +161,8 @@ def create_solver(N:          int   = 20,
         ocp.solver_options.nlp_solver_max_iter = 200
 
     ocp.code_export_directory = build_path(f'c_generated_code_tracking{tag}')
-    return AcadosOcpSolver(ocp, json_file=build_path(f'acados_ocp_tracking{tag}.json'),
-                           verbose=False)
+    return RotorMpcSolver(AcadosOcpSolver(ocp, json_file=build_path(f'acados_ocp_tracking{tag}.json'),
+                                          verbose=False))
 
 
 # ─────────────────────────────────────────────────────────────────

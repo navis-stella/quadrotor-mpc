@@ -4,7 +4,7 @@
 |---|---|
 | Git tag | `stage4` (13-state model; tag `rigid-body` = all stages before the motor dynamics) |
 | Files | `stage4_estimation/` `state_est_ekf.py`, `observability_check.py`, `closed_loop.py`, `simulate_ekf.py` (+ `core/sensor_simulator.py`, Stage 3 `ocp_config_offsetfree.py`, `core/ss_target.py`) |
-| Model | motor dynamics: MPC state $[x;\, f]$ (17), input $f_{\text{cmd}}$, rotor-speed plant ([model](quadrotor_model.md)) |
+| Model | motor dynamics: MPC in rotor-speed coordinates $[x;\, \Omega]$ (17, AS-RTI), EKF in thrust units with the plant's exact speed loop, rotor-speed plant ([model](quadrotor_model.md)) |
 | Measurement | $`y = [p;\, q;\, \omega] \in \mathbb{R}^{10}`$ with Gaussian noise; $v$, the rotor thrusts $f$ and $d$ unmeasured |
 | Estimator | augmented EKF on $`z = [x;\, f;\, d] \in \mathbb{R}^{23}`$ |
 | Results | `results/stage4a_ekf/` |
@@ -41,8 +41,13 @@ The estimator works on the augmented state of Stage 3,
 
 ```math
 z = [x;\; f;\; d] \in \mathbb{R}^{23}, \qquad
-\dot z = f_{\text{aug}}(z, u) = \begin{bmatrix} f(x, f, d) \\ (f_{\text{cmd}} - f)/\tau_m \\ 0 \end{bmatrix},
+\dot z = f_{\text{aug}}(z, u) = \begin{bmatrix} f(x, f, d) \\ 2 k_f \Omega\, (\Omega_{\text{cmd}} - \Omega)/\tau_m \\ 0 \end{bmatrix},
+\qquad \Omega = \sqrt{f / k_f}, \quad \Omega_{\text{cmd}} = \sqrt{f_{\text{cmd}} / k_f},
 ```
+
+where the thrust row is the plant's speed loop written in thrust units
+([model](quadrotor_model.md#motor-dynamics)); at hover it linearizes to the lag
+$`(f_{\text{cmd}} - f)/\tau_m`$.
 
 with a measurement that is a linear selection of $z$:
 
@@ -100,8 +105,8 @@ pair at $5.0 \times 10^{-2} = T_s$ (one integration) and a triple at $2.5 \times
 **What would measuring the thrust add?** For comparison, the check also runs with
 $`y = [p;\, q;\, \omega;\, f]`$, as if the ESCs reported rpm telemetry. It is full rank with the
 same smallest singular values: locally, the thrust measurement adds no observability. Its
-value would be practical: it would correct $\hat f$ directly when the rotors do not follow the
-model's lag, which here only happens in the saturated take-off ([§5.3](#53-thrust-estimation)).
+value would be practical: it would correct $\hat f$ directly instead of only through the motion
+it causes, which matters when the motor model is wrong ([§5.3](#53-thrust-estimation)).
 
 This check is local and single-point; [Stage 4b](stage4b_mhe.md#3-detectability-certificate-detectability_checkpy) needs and
 provides a much stronger, non-local detectability statement.
@@ -154,7 +159,7 @@ $R$ is matched to the sensor.
 | velocity | $2 \cdot 10^{-3}$ | $10^{-4}$ | $1.0$ | unmeasured, absorbs model error |
 | quaternion | $2 \cdot 10^{-5}$ | $10^{-6}$ | $10^{-2}$ | measured |
 | body rate | $2 \cdot 10^{-5}$ | $10^{-6}$ | $10^{-2}$ | measured |
-| thrust | $10^{-2}$ N²/s | $5 \cdot 10^{-4}$ | $0.1$ | unmeasured; prior $f_{\text{hover}}$, $Q$ covers the plant's lag mismatch |
+| thrust | $10^{-2}$ N²/s | $5 \cdot 10^{-4}$ | $0.1$ | unmeasured; prior $f_{\text{hover}}$, $Q$ leaves room for motor-model error |
 | force disturbance | $0.2$ N²/s | $10^{-2}$ | $1.0$ | sets the $\hat d_f$ bandwidth (≈ 1 s transient) |
 | torque disturbance | $2 \cdot 10^{-3}$ N²m²/s | $10^{-4}$ | $0.1$ | well observable through $\omega$ |
 
@@ -222,9 +227,13 @@ estimation errors now affect the closed loop.
 The body-rate box keeps the plant inside the envelope on which the Stage 4b MHE certificate
 holds ($\lvert\omega_i\rvert \le 2$ rad/s). It is part of the controller in *both* runs, so it does
 not bias the comparison. It does make the transient slower than in Stage 3, where the pitch rate
-reached $3.5$ rad/s. The box is soft and the thrust lag delays the braking torque, so the true
-rate overshoots it: with the 13-state margin of $0.9\,\omega_{\max}$ the MHE run reached
-$2.03$ rad/s, outside the envelope; $0.85\,\omega_{\max}$ keeps both runs inside.
+reached $3.5$ rad/s. The box is soft and the speed loop delays the braking torque, so the true
+rate overshoots it slightly: $1.72$ rad/s in the run below, at most $1.83$ rad/s over 20
+sensor-noise seeds per estimator ([Stage 4b](stage4b_mhe.md)). Two model errors made the
+overshoot much larger before: the first-order lag $`(f_{\text{cmd}} - f)/\tau_m`$ in the models,
+which under-predicts the torque in hard thrust reversals (up to $2.6$ rad/s), and the RTI
+linearization under idle-to-full command jumps, which the advanced-step RTI of the MPC removes
+([model](quadrotor_model.md#motor-dynamics)).
 
 ```bash
 ./run.sh stage4_estimation/observability_check.py   # rank + PBH check at hover
@@ -253,7 +262,7 @@ command, against the augmented model integrated with 20 RK4 substeps per sample:
 hover fixed point exactly over 10 s, recovers a true $v_x = 1$ m/s that it starts at $0$ (error
 $< 10^{-12}$ at 10 s), recovers $d_{fx} = 0.5$ N (within $5\,\%$ after $0.25$ s,
 error $< 10^{-12}$ at 10 s), and recovers rotor thrusts that differ from its hover prior by
-$\pm 0.3$ N (error $< 10^{-7}$ after $0.5$ s, while $\hat d$ moves by at most $0.002$ N).
+$\pm 0.3$ N (error $< 10^{-7}$ after $0.5$ s, while $\hat d$ moves by at most $0.025$).
 
 ## 5. Results
 
@@ -265,8 +274,8 @@ per-axis mean absolute error, as computed by `closed_loop.metrics()`.
 ![Velocity estimate vs truth](../results/stage4a_ekf/velocity_estimation.png)
 
 Velocity is the state that must be inferred, so this is the real test of the estimator. During
-the maneuver the EKF tracks the true velocity closely, including the $4.6$ m/s peak in $v_z$
-at $t = 0.4$ s (largest error during the first 2 s: $0.21$, $0.35$, $0.26$ m/s in $x, y, z$).
+the maneuver the EKF tracks the true velocity closely, including the $4.9$ m/s peak in $v_z$
+at $t = 0.4$ s (largest error during the first 2 s: $0.22$, $0.35$, $0.20$ m/s in $x, y, z$).
 In steady state the estimate carries visible noise: the velocity error is
 $50$ mm/s (13-state version: $53$ mm/s). Position noise of 1 cm per sample, differentiated by
 the filter over one $50$ ms step, is the main source.
@@ -276,74 +285,75 @@ the filter over one $50$ ms step, is the main source.
 ![Disturbance estimate](../results/stage4a_ekf/disturbance.png)
 
 The force estimates reach the right *mean* within about $1$ s, as intended by the tuning. In
-the first second, while the take-off saturates the motors, $\hat d_{fz}$ dips to $-3.9$ N and
-$\hat d_{fx}$, $\hat d_{fy}$ swing by up to $1.1$ N: the thrust estimate is wrong there
-([§5.3](#53-thrust-estimation)), and the EKF explains part of the resulting motion with $d$. Over
-$t = 5\text{–}10$ s the estimates fluctuate with a standard deviation of about $0.1$ N on all three
-axes ($0.11$, $0.09$, $0.09$ N for $x, y, z$). Relative to the true values this matters most for
-the horizontal components: $\pm 0.1$ N is small against $2.94$ N in $z$ but $`20\text{–}30\%`$ of
-$0.5$ N and $0.3$ N in $x$ and $y$. The torque estimates fluctuate around zero with a standard
-deviation of about $3 \cdot 10^{-3}$ N·m.
+the first second, while the take-off saturates the motors, $\hat d_{fx}$ and $\hat d_{fy}$ swing
+by up to $0.7$ N: the EKF explains part of the velocity error of that phase with $d$.
+$\hat d_{fz}$ does not overshoot its true value. Over $t = 5\text{–}10$ s the estimates fluctuate
+with a standard deviation of about $0.1$ N on all three axes ($0.11$, $0.10$, $0.09$ N for
+$x, y, z$). Relative to the true values this matters most for the horizontal components:
+$\pm 0.1$ N is small against $2.94$ N in $z$ but $`20\text{–}30\%`$ of $0.5$ N and $0.3$ N in $x$
+and $y$. The torque estimates fluctuate around zero with a standard deviation of about
+$2 \cdot 10^{-3}$ N·m.
 
-**A small bias in $\hat d_{fz}$, and why it does no harm.** The horizontal estimates are nearly
-unbiased (mean error $\le 0.009$ N), but $\hat d_{fz}$ sits $0.043$ N below the true value. The
-cause is the motor model: under the noisy commands the rotors spin down faster than they spin
-up, so on average they deliver less than commanded. Over $t = 5\text{–}10$ s the commands sum to
-$12.81$ N, the rotors to $12.77$ N. The EKF's lag is symmetric, so its total thrust estimate follows
-the commands ($12.81$ N, $0.04$ N too high), and it balances the excess with an extra downward
-$\hat d_{fz}$. The position nevertheless has no bias (mean offset $\le 1.3$ mm per axis):
-$\hat d$ is a *lumped* disturbance that absorbs every steady mismatch between model and plant,
-not just the wind and the mass, and offset-free control only needs the model with $\hat d$ to
-predict the plant correctly.
+**No bias.** The mean error is at most $0.008$ N per axis. Under the noisy commands the rotors
+spin down faster than they spin up, so on average they deliver less than commanded: over
+$t = 5\text{–}10$ s the commands sum to $12.81$ N, the rotors to $12.76$ N. The EKF's model has the
+same asymmetric speed loop, so its total thrust estimate ($12.78$ N) follows the rotors, not the
+commands. An earlier version with the symmetric first-order lag followed the commands and
+balanced the excess with a $\hat d_{fz}$ $0.04$ N below the true value; the position had no bias
+even then, because $\hat d$ is a *lumped* disturbance that absorbs every steady mismatch between
+model and plant, and offset-free control only needs the model with $\hat d$ to predict the plant
+correctly.
 
 ### 5.3 Thrust estimation
 
 ![Thrust estimate vs truth](../results/stage4a_ekf/thrust_estimation.png)
 
 Gray steps are the commands, red the true rotor thrust $k_f \Omega^2$, blue the estimate. In
-steady state $\hat f$ follows the rotors with a mean absolute error of $0.007\text{–}0.012$ N per
-motor, well inside the command fluctuations of $\pm 0.5$ N. The exception is the saturated
-take-off: between $0.4$ and $0.8$ s the commands drop to idle, the rotors spin down faster than
-the model's lag predicts, and $\hat f$ stays too high by up to $0.9$ N on single motors. Nothing
-measures the thrust directly, so the error is only corrected through the motion it causes.
+steady state $\hat f$ follows the rotors with a mean absolute error of $0.001\text{–}0.002$ N per
+motor, well inside the command fluctuations of $\pm 0.5$ N. The saturated take-off is no exception:
+the largest error during the first 2 s is $0.04$ N, at $t = 0.75$ s. Nothing measures the thrust,
+so an error could only be corrected through the motion it causes; the exact speed loop makes the
+commands predict it well. With the first-order lag in the model, the rotors spun down faster
+than predicted when the commands dropped to idle, and $\hat f$ stayed too high by up to $0.9$ N
+on single motors.
 
 ### 5.4 States and inputs
 
 ![Plant state](../results/stage4a_ekf/states.png)
 
-Position overshoots by $18$ cm in $x$ at $t = 1.40$ s (13-state version: $15$ cm), is within 5 cm
-of the reference at $1.95$ s and within 3 cm at $2.00$ s. The overshoot comes from the take-off
-transient: with $\hat f$ too high while the rotors idle, the MPC brakes from a wrong state and
-pitches to $-35°$ to recover. Afterwards the drone holds the reference with an error of $10$ mm
-and no bias (mean offset $\le 1.3$ mm per axis). The pitch rate runs into the $1.7$ rad/s box
-and overshoots it to $1.97$ rad/s ([§3.2](#32-closed-loop)), just inside the $2$ rad/s envelope
-of the Stage 4b certificate.
+Position overshoots by $6.5$ cm in $x$ at $t = 1.30$ s, is within 5 cm of the reference at
+$1.85$ s and within 3 cm at $2.00$ s. The drone pitches to $-39°$ while it brakes. With the
+first-order lag in the models the overshoot was $18$ cm (13-state version: $15$ cm): $\hat f$ was
+too high while the rotors idled, and the MPC braked from a wrong state. Afterwards the drone
+holds the reference with an error of $10$ mm and no bias (mean offset $\le 1.4$ mm per axis).
+The pitch rate runs into the $1.7$ rad/s box and overshoots it to $1.72$ rad/s
+([§3.2](#32-closed-loop)), well inside the $2$ rad/s envelope of the Stage 4b certificate.
 Roll and pitch settle around the equilibrium tilt of Stage 3
-($\phi_s = -1.35°$, $\theta_s = -2.24°$; measured mean $-1.41°$, $-2.16°$), but with a standard
-deviation of $1.4°$ and $1.8°$: the noisy $\hat d$ moves the target attitude, and the noisy $\hat v$
+($\phi_s = -1.35°$, $\theta_s = -2.24°$; measured mean $-1.41°$, $-2.14°$), but with a standard
+deviation of $1.4°$ and $1.9°$: the noisy $\hat d$ moves the target attitude, and the noisy $\hat v$
 moves the MPC's initial state.
 
 ![Thrust commands and rotor thrust](../results/stage4a_ekf/inputs.png)
 
 The same noise is visible in the thrusts. Thin steps are the commands, thick lines the rotor
-thrust $k_f\Omega^2$. The commands fluctuate with a standard deviation of $0.41\text{–}0.48$ N per
-motor ($0.96$ N in total); the rotors smooth them through the speed loop to $0.26\text{–}0.29$ N
-($0.68$ N in total). The mean rotor thrust is $12.77$ N, the equilibrium $T_s$.
+thrust $k_f\Omega^2$. The commands fluctuate with a standard deviation of $0.40\text{–}0.49$ N per
+motor ($0.95$ N in total); the rotors smooth them through the speed loop to $0.26\text{–}0.29$ N
+($0.67$ N in total). The mean rotor thrust is $12.76$ N, the equilibrium $T_s$.
 
 <p align="center">
   <img src="../results/stage4a_ekf/trajectory_3d.png" alt="3D flight path" width="60%">
 </p>
 
-The vertical motion comes in two bursts ($v_z$ peaks of $4.6$ m/s at $t = 0.4$ s and $1.6$ m/s at
-$1.05$ s), separated by the idle-thrust braking phase, while $x$ overshoots and returns. The path
+The vertical motion comes in two bursts ($v_z$ peaks of $4.9$ m/s at $t = 0.4$ s and $2.0$ m/s at
+$0.70$ s), separated by a short braking phase, while $x$ overshoots and returns. The path
 therefore bends past the target in $x$ before settling.
 
 ### 5.5 Computation time
 
 ![Computation time](../results/stage4a_ekf/solve_time.png)
 
-The EKF takes $0.6$ ms per step on average ($1.0$ ms at the 99th percentile), the MPC
-$2.8$ ms. Both are far below the $50$ ms sample time. The EKF is faster than the 13-state
+The EKF takes $0.4$ ms per step on average ($0.6$ ms at the 99th percentile), the MPC
+$3.9$ ms ($8.9$ ms; both AS-RTI phases). Both are far below the $50$ ms sample time. The EKF is faster than the 13-state
 version although its state is larger: the prediction is now one compiled CasADi call for the
 step and its Jacobian, instead of four Python-level RK4 stage evaluations plus a Jacobian.
 Wall-clock numbers vary from run to run.
@@ -353,11 +363,12 @@ Wall-clock numbers vary from run to run.
 - **The partial-measurement loop works.** With only $`[p;\, q;\, \omega]`$ measured, the augmented
   EKF reconstructs velocity, rotor thrusts and disturbance well enough for offset-free
   tracking: no position bias, attitude and thrust at the analytical equilibrium on average.
-- **Unmeasured thrust costs transient quality, not steady-state accuracy.** $\hat f$ is accurate
-  to $0.02$ N in steady state but off by up to $0.9$ N while the motors saturate, which turns
-  into a larger overshoot.
-- **$\hat d$ is a lumped disturbance.** It also absorbs the plant's lag asymmetry
-  ($0.06$ N in $\hat d_{fz}$), and the position stays unbiased anyway.
+- **Unmeasured thrust needs a good motor model.** With the plant's speed loop in the model,
+  $\hat f$ is accurate to $0.002$ N in steady state and $0.04$ N during the saturated take-off.
+  With the first-order lag it was off by $0.9$ N there, and the overshoot was $18$ cm instead
+  of $6.5$ cm.
+- **$\hat d$ is a lumped disturbance.** It absorbed the lag asymmetry of the first-order model
+  ($0.04$ N in $\hat d_{fz}$), and the position stayed unbiased anyway.
 - **Check the numerics of a check.** Fast states (the thrust lag) break both the Euler
   covariance step and the unscaled observability matrix; the exact discrete Jacobian and a
   time-scaled $\mathcal{O}$ with a PBH cross-check fix them.

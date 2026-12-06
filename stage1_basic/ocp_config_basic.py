@@ -5,9 +5,10 @@ Creates and returns the acados OCP solver.
 
 Stage 1:  W_e = Q   (simple terminal cost, no terminal constraint)
 
-Prediction model: the motor-dynamics model (quadrotor_model.
-create_thrust_lag_model, d = 0) — 17 states [x (13); f (4)], input the thrust
-COMMAND f_cmd, rotor thrusts following with ḟ = (f_cmd − f)/τ_m.
+Prediction model: the plant's speed loop in rotor-speed coordinates
+(quadrotor_model.create_rotor_mpc_model, d = 0) — 17 states [x (13); Ω (4)],
+input the speed command ν = Ω_cmd, Ω̇ = (ν − Ω)/τ_m. Cost, references and the
+solver interface are in thrust units, f = k_f Ω², f_cmd = k_f ν² (core.rotor_mpc).
 The terminal cost is simply Q — no DARE or Lyapunov computation.
 This is the simplest possible NMPC formulation: it works, but
 provides no infinite-horizon cost guarantee at the prediction tail.
@@ -18,7 +19,8 @@ import casadi as ca
 from scipy.linalg import block_diag
 from acados_template import AcadosOcp, AcadosOcpSolver
 
-from core.quadrotor_model import create_thrust_lag_model, f_hover, F_MIN, F_MAX, NX, NXM, NU
+from core.quadrotor_model import create_rotor_mpc_model, f_hover, NX, NXM, NU
+from core.rotor_mpc       import thrust_view, NU_MIN, NU_MAX, RotorMpcSolver, configure_solver
 from core.codegen import build_path
 
 
@@ -62,16 +64,18 @@ def create_solver(x_ref:     np.ndarray,
         keeps the Gauss-Newton Hessian positive definite in the input).
 
     Constraints:
-        F_MIN <= f_cmd,i <= F_MAX   for each motor  (idle speed, full throttle)
-        The thrust states need no bound: ḟ = (f_cmd − f)/τ_m keeps f between
-        its start value and the command, i.e. inside the same envelope.
+        Ω_min <= ν_i <= Ω_max   for each motor (= F_MIN <= f_cmd,i <= F_MAX: idle
+        speed, full throttle). The rotor states need no bound: the speed loop
+        keeps Ω between its start value and the command, i.e. inside the same envelope.
 
-    Solver:  SQP_RTI + ERK4 (2 steps per shooting interval, for the motor lag)
+    Solver:  SQP_RTI with advanced-step preparation (AS-RTI level D, core.rotor_mpc)
+             + ERK4 (2 steps per shooting interval, for the motor lag)
 
     Returns:
-        AcadosOcpSolver ready to be called in the simulation loop
+        RotorMpcSolver (AcadosOcpSolver in thrust units) for the simulation loop
     """
-    model = create_thrust_lag_model()
+    model = create_rotor_mpc_model()
+    x_f, u_f = thrust_view(model.x, model.u)
     ocp   = AcadosOcp()
     ocp.model = model
 
@@ -82,8 +86,8 @@ def create_solver(x_ref:     np.ndarray,
     ocp.cost.cost_type_e = 'NONLINEAR_LS'
 
     # cost expressions: what we penalize
-    ocp.model.cost_y_expr   = ca.vertcat(model.x, model.u)  # stage:    [x; f; f_cmd] (21-dim)
-    ocp.model.cost_y_expr_e = model.x                       # terminal: [x; f]        (17-dim)
+    ocp.model.cost_y_expr   = ca.vertcat(x_f, u_f)          # stage:    [x; f; f_cmd] (21-dim)
+    ocp.model.cost_y_expr_e = x_f                           # terminal: [x; f]        (17-dim)
 
     ocp.cost.W   = block_diag(Q, Q_F, R_CMD)    # stage weight    (21×21)
     ocp.cost.W_e = block_diag(Q, Q_F)           # terminal weight (17×17) — simple, no DARE
@@ -95,14 +99,14 @@ def create_solver(x_ref:     np.ndarray,
     # ── Constraints ─────────────────────────────────────────────
     ocp.constraints.x0 = np.zeros(NXM)                 # updated at runtime
 
-    ocp.constraints.lbu   = np.full(NU, F_MIN)         # idle: ESCs keep the props spinning
-    ocp.constraints.ubu   = np.full(NU, F_MAX)         # full throttle (shared envelope)
+    ocp.constraints.lbu   = NU_MIN                     # idle: ESCs keep the props spinning
+    ocp.constraints.ubu   = NU_MAX                     # full throttle (shared envelope)
     ocp.constraints.idxbu = np.arange(NU)
 
     # ── Solver Options ───────────────────────────────────────────
     ocp.solver_options.N_horizon       = N
     ocp.solver_options.tf              = T_horizon
-    ocp.solver_options.nlp_solver_type = 'SQP_RTI'
+    configure_solver(ocp)                   # SQP_RTI, advanced-step level D (core.rotor_mpc)
     ocp.solver_options.integrator_type = 'ERK'
     ocp.solver_options.sim_method_num_stages = 4
     ocp.solver_options.sim_method_num_steps  = 2       # τ_m = 30 ms < Ts = 50 ms: one RK4 step
@@ -113,4 +117,4 @@ def create_solver(x_ref:     np.ndarray,
     ocp.solver_options.print_level     = 0
 
     ocp.code_export_directory = build_path('c_generated_code')
-    return AcadosOcpSolver(ocp, json_file=build_path(f'{ocp.model.name}_ocp.json'))
+    return RotorMpcSolver(AcadosOcpSolver(ocp, json_file=build_path(f'{ocp.model.name}_ocp.json')))

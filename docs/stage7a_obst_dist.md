@@ -17,10 +17,10 @@ discrete-time control barrier function.
 | | |
 |---|---|
 | Git tag | `stage7` (13-state model; tag `rigid-body` = all stages before the motor dynamics) |
-| Model / plant | motor dynamics: Stage 6 thrust-lag OCP with $\hat d = 0$, rotor-speed plant (`create_rotor_plant()`), no disturbance ([model](quadrotor_model.md)) |
+| Model / plant | motor dynamics: Stage 6 OCP in rotor-speed coordinates with $\hat d = 0$, rotor-speed plant (`create_rotor_plant()`), no disturbance ([model](quadrotor_model.md)) |
 | Feedback | full state, $\hat x = [x;\, k_f \Omega^2]$ |
 | Horizon | $N = 20$, $T = 1$ s, $T_s = 0.05$ s (as Stage 6) |
-| Solver | acados `SQP_RTI`, `PARTIAL_CONDENSING_HPIPM`, Gauss-Newton, ERK4 (2 steps), shifted and projected warm start |
+| Solver | acados `SQP_RTI` with AS-RTI level D (as Stage 1), `PARTIAL_CONDENSING_HPIPM`, Gauss-Newton, ERK4 (2 steps), shifted and projected warm start |
 | Reference | Stage 6 helix + flatness map with thrust commands (`motor_horizon`; 2 m/s, 3 turns, 22.85 s) |
 | Obstacles | 3 infinite vertical cylinders, radius 0.2 m |
 | Entry point | `./run.sh stage7_obstacle/simulate_obst_dist.py` → `results/stage7a_obst_dist/` |
@@ -41,8 +41,8 @@ radius and $p$ is treated as a point. The OCP gets
 \end{aligned}
 ```
 
-with the cost, the dynamics (thrust-lag model, $x = [\text{body};\, f]$, $u = f_{\text{cmd}}$) and the soft rate
-bound of Stage 6 unchanged.
+with the cost, the dynamics (motor model in rotor-speed coordinates, $x = [\text{body};\, \Omega]$,
+$u = \nu$, cost in thrust units) and the soft rate bound of Stage 6 unchanged.
 
 **Constraint, not cost.** The obstacle could also enter the cost as a repulsive term
 ("potential field"). Such a term changes the optimum even when the obstacle is far away and gives
@@ -228,16 +228,16 @@ All figures are in `results/stage7a_obst_dist/`; the numbers are printed by `sum
 | failed OCP calls | 0 / 457 |
 | min gap to a pillar, at the samples | 50.0 mm ($= \delta$) |
 | min gap between the samples (straight segments) | 47.4 mm |
-| max pillar slack | $4 \cdot 10^{-12}$ m² |
+| max pillar slack | $2 \cdot 10^{-12}$ m² |
 | $\lVert p - p_r \rVert$ RMS / max | 176 / 351 mm (deliberate) |
-| max tilt | 26.4° (reference 17.5°) |
-| max $\lvert\omega\rvert$ | 1.02 rad/s (soft bound 1.70, never reached) |
-| thrust commands / rotor thrust | $`[2.05,\, 5.20]`$ / $`[2.10,\, 4.79]`$ N, never saturated |
-| MPC time mean / p99 / max | 7.9 / 17.2 / 25.9 ms (budget 50 ms) |
+| max tilt | 26.6° (reference 17.5°) |
+| max $\lvert\omega\rvert$ | 1.05 rad/s (soft bound 1.70, never reached) |
+| thrust commands / rotor thrust | $`[2.10,\, 5.12]`$ / $`[2.15,\, 4.74]`$ N, never saturated |
+| MPC time mean / p99 / max | 11.5 / 19.5 / 23.3 ms (budget 50 ms) |
 
 Compared with the 13-state version (tag `stage7`: 188 / 378 mm, 25.9° tilt, body rates at the
 1.8 rad/s bound in 1.7 % of the samples) the flight keeps the same margin and sides but swerves
-more gently: the body rates stay at 1.02 rad/s. Several changes of Stages 1–6 act together here and
+more gently: the body rates stay at 1.05 rad/s. Several changes of Stages 1–6 act together here and
 are not separated: the $T_s$-scaled DARE terminal cost (20× smaller than the old unscaled one), the
 Stage 1 weights, and the thrust lag itself.
 
@@ -297,17 +297,17 @@ the top view shows the true horizontal clearance.
 
 ![inputs](../results/stage7a_obst_dist/inputs.png)
 
-- Roll reaches 25.3° and pitch 17.4° during the swerves, against 17.5° on the reference.
-- The body rates stay at or below 1.02 rad/s, never at the soft bound of 1.7 rad/s.
-- The thrust commands stay in $`[2.05,\, 5.20]`$ N and the rotor thrust in $`[2.10,\, 4.79]`$ N, far from
+- Roll reaches 25.4° and pitch 17.4° during the swerves, against 17.5° on the reference.
+- The body rates stay at or below 1.05 rad/s, never at the soft bound of 1.7 rad/s.
+- The thrust commands stay in $`[2.10,\, 5.12]`$ N and the rotor thrust in $`[2.15,\, 4.74]`$ N, far from
   both limits $`[0.07,\, 7.36]`$ N. The rotors smooth the command steps through the speed loop.
 
 ### 8.6 Computation time
 
-The mean MPC time is 7.9 ms, with the motor reference of Stage 6 (`MotorReference`, one new
-interval of the yaw-differential ODE per call) and three constraint rows per node. The maximum,
-26 ms, stays below the 50 ms sample time. As in Stage 6, the times are wall-clock times on WSL
-and vary between runs (this run shared the CPU with other jobs).
+The mean MPC time is 11.5 ms, with the motor reference of Stage 6 (`MotorReference`, one new
+interval of the yaw-differential ODE per call), both phases of the advanced-step RTI and three
+constraint rows per node. The maximum, 23 ms, stays below the 50 ms sample time. As in Stage 6,
+the times are wall-clock times on WSL and vary between runs.
 
 ## 9. Observations and limitations
 

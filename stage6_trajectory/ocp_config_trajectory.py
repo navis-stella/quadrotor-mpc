@@ -12,9 +12,10 @@ has to correct deviations, not fight an inconsistent target:
     s.t.   x_{i+1} = f(x_i, u_i, d̂),   x_0 = x̂(t)
            F_MIN ≤ u_i ≤ F_MAX,   |ω_i| ≤ ω_max (soft, optional)
 
-Motor-dynamics model: x = [body (13); f (4)], u = f_cmd,
-ḟ = (f_cmd − f)/τ_m. The reference comes from
-reference_flatness.motor_horizon: x_r = [x_r,body; f_r], u_r = f_r + τ_m·ḟ_r,
+Motor-dynamics model in rotor-speed coordinates (core.rotor_mpc): x = [body (13);
+Ω (4)], u = ν = Ω_cmd, Ω̇ = (ν − Ω)/τ_m; cost, reference and interface in thrust
+units [body; f], f_cmd. The reference comes from
+reference_flatness.motor_horizon: x_r = [x_r,body; f_r], u_r = k_f (Ω_r + τ_m Ω̇_r)²,
 an exact trajectory of the thrust-lag model. Stage 7 adds its obstacle
 constraints to exactly this OCP (create_ocp).
 
@@ -64,8 +65,9 @@ import casadi as ca
 from scipy.linalg import block_diag
 from acados_template import AcadosOcp, AcadosOcpSolver
 
-from core.quadrotor_model import (create_thrust_lag_disturbance_model,
-                                  quat_error_casadi, f_hover, F_MIN, F_MAX, NX, NXM, NU, ND)
+from core.quadrotor_model import (create_rotor_mpc_model,
+                                  quat_error_casadi, f_hover, NX, NXM, NU, ND)
+from core.rotor_mpc       import thrust_view, NU_MIN, NU_MAX, RotorMpcSolver, configure_solver
 from core.terminal_cost import compute_thrust_lag_dare_terminal_cost
 from stage1_basic.ocp_config_basic import Q, Q_F, R_CMD
 from stage3_offsetfree.ocp_config_offsetfree import add_soft_omega_box
@@ -117,13 +119,12 @@ def create_ocp(N:         int   = 20,
                       None = no rate limit
     """
     Ts = T_horizon / N
-    acados_model = create_thrust_lag_disturbance_model()
+    acados_model = create_rotor_mpc_model(disturbance=True)
     acados_model.name = 'quadrotor_trajectory'
     nx, idx_e, ne, n_rk4 = NXM, IDX_E, NE, 2              # τ_m < Ts
     W_x   = Q_MOTOR[np.ix_(idx_e, idx_e)]
     R_u   = R_CMD
     P_lqr = compute_thrust_lag_dare_terminal_cost(Q_MOTOR, R_CMD, Ts)
-    u_min = F_MIN
 
     d   = acados_model.p                              # d̂ (6), as in Stage 3–4
     x_r = ca.SX.sym('x_r', nx)                        # reference state at the node
@@ -137,21 +138,22 @@ def create_ocp(N:         int   = 20,
 
     # ── Stage cost ‖[e; u − u_r]‖²_W ───────────────────────────
     ocp.cost.cost_type    = 'NONLINEAR_LS'
-    ocp.model.cost_y_expr = ca.vertcat(state_error(acados_model.x, x_r), acados_model.u - u_r)
+    x_f, u_f = thrust_view(acados_model.x, acados_model.u)        # thrust units
+    ocp.model.cost_y_expr = ca.vertcat(state_error(x_f, x_r), u_f - u_r)
     ocp.cost.W            = block_diag(W_x, R_u)
     ocp.cost.yref         = np.zeros(ne + NU)
 
     # ── Terminal cost ‖e_N‖²_P  (hover DARE, error coordinates) ─
     ocp.cost.cost_type_e    = 'NONLINEAR_LS'
-    ocp.model.cost_y_expr_e = state_error(acados_model.x, x_r)
+    ocp.model.cost_y_expr_e = state_error(x_f, x_r)
     ocp.cost.W_e            = P_lqr[np.ix_(idx_e, idx_e)]
     ocp.cost.yref_e         = np.zeros(ne)
 
     # ── Constraints ─────────────────────────────────────────────
     ocp.constraints.x0 = np.zeros(nx)                             # runtime
 
-    ocp.constraints.lbu   = np.full(NU, u_min)
-    ocp.constraints.ubu   = np.full(NU, F_MAX)
+    ocp.constraints.lbu   = NU_MIN
+    ocp.constraints.ubu   = NU_MAX
     ocp.constraints.idxbu = np.arange(NU)
 
     if omega_max is not None:
@@ -160,7 +162,7 @@ def create_ocp(N:         int   = 20,
     # ── Solver Options ───────────────────────────────────────────
     ocp.solver_options.N_horizon       = N
     ocp.solver_options.tf              = T_horizon
-    ocp.solver_options.nlp_solver_type = 'SQP_RTI'
+    configure_solver(ocp)                   # SQP_RTI, advanced-step level D (core.rotor_mpc)
     ocp.solver_options.integrator_type = 'ERK'
     ocp.solver_options.sim_method_num_stages = 4
     ocp.solver_options.sim_method_num_steps  = n_rk4
@@ -182,8 +184,8 @@ def create_solver(N:         int   = 20,
         AcadosOcpSolver — feed it with set_trajectory + set_initial_state
     """
     ocp = create_ocp(N, T_horizon, omega_max)
-    return AcadosOcpSolver(ocp, json_file=build_path('acados_ocp_trajectory.json'),
-                           verbose=False)
+    return RotorMpcSolver(AcadosOcpSolver(ocp, json_file=build_path('acados_ocp_trajectory.json'),
+                                          verbose=False))
 
 
 # ─────────────────────────────────────────────────────────────────

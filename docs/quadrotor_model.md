@@ -94,31 +94,71 @@ first-order lag:
 \text{state } [x;\, \Omega] \in \mathbb{R}^{17}.
 ```
 
-**MPC prediction model** (`create_thrust_lag_model`, `create_thrust_lag_disturbance_model`) — the
-thrusts are states, with the lag written directly in thrust:
+**MPC prediction model** (`create_rotor_mpc_model`) — the plant's speed loop itself, in the same
+coordinates: the rotor speeds are states, the input is the speed command $\nu = \omega_{\text{cmd}}$,
 
 ```math
-\dot f_i = \frac{f_{\text{cmd},i} - f_i}{\tau_m},
+\dot\Omega_i = \frac{\nu_i - \Omega_i}{\tau_m},
 \qquad
-\text{state } [x;\, f] \in \mathbb{R}^{17},
-\quad \text{input } f_{\text{cmd}} .
+f_i = k_f \Omega_i^2,
+\qquad
+\text{state } [x;\, \Omega] \in \mathbb{R}^{17},
+\quad \text{input } \nu ,
 ```
 
-The two agree to first order: differentiating $f = k_f \Omega^2$ gives
+with the bounds $\Omega_{\min} \le \nu_i \le \Omega_{\max}$, which are $f_{\min} \le f_{\text{cmd},i} \le f_{\max}$.
+The OCPs write their cost and constraints in thrust units through `core/rotor_mpc.py`:
+`thrust_view` maps $[x;\, \Omega]$, $\nu$ to $[x;\, k_f \Omega^2]$, $k_f \nu^2$, and `RotorMpcSolver`
+converts states and commands at the solver interface. Weights, references, terminal costs and
+logs therefore stay in newtons. At hover the change of coordinates is linear to first order
+($\delta f = 2 k_f \Omega_h \delta\Omega$), so the hover DARE and Lyapunov matrices computed in
+thrust coordinates keep the same quadratic form.
+
+**Thrust-coordinate form** (`create_thrust_lag_model`, `create_thrust_lag_disturbance_model`; the EKF
+and the offline analyses) — the same physics with the thrusts as states. Differentiating
+$f = k_f \Omega^2$:
 
 ```math
 \dot f = 2 k_f \Omega\, \dot\Omega = \frac{f_{\text{cmd}} - f}{\tau_m} \cdot \frac{2\Omega}{\omega_{\text{cmd}} + \Omega},
+\qquad
+\Omega = (f / k_f)^{1/2},
+\quad
+\omega_{\text{cmd}} = (f_{\text{cmd}} / k_f)^{1/2} .
 ```
 
-and the last factor is $1$ for small steps. For large steps the plant spins up slower
-($\omega_{\text{cmd}} > \Omega$, factor $< 1$) and spins down faster than the MPC model: a small,
-realistic plant–model mismatch. `core/motor_check.py` measures it (time to 63 % of a step:
-30 ms small step, 35 ms to full throttle, 18 ms to idle) and checks the hover equilibrium and
-the linearization.
+The last factor is $1$ for small steps, so at hover this is the first-order lag
+$\dot f = (f_{\text{cmd}} - f)/\tau_m$. For large steps the rotors spin up slower
+($\omega_{\text{cmd}} > \Omega$, factor $< 1$) and spin down faster. `core/motor_check.py` measures it
+(time to 63 % of a step: 30 ms small step, 35 ms to full throttle, 18 ms to idle) and shows that
+the first-order lag misses the difference.
 
-The rotor speeds are measured (ESC rpm telemetry) and passed to the MPC as $f = k_f \Omega^2$
-(`rotor_to_thrust_state`). The input bounds sit on the command; the thrust states need none,
-since the lag keeps $f$ between its start value and the command.
+**Why not the first-order lag, and why speed coordinates.** The first-order lag in $f$ was the
+prediction model up to here. In Stage 4 the disturbance estimate drives hard thrust reversals, and
+the lag misses the term $`-k_f (\omega_{\text{cmd}} - \Omega)^2 / \tau_m`$: the MPC under-predicted the
+braking torque, and over 20 sensor-noise seeds the body rate overshot its 1.7 rad/s soft bound to
+2.3–6 rad/s. The exact form in $f$ did not fix it. Its slope
+$`\partial \dot f / \partial f_{\text{cmd}}`$ grows like $(f_{\text{cmd}})^{-1/2}$, and `SQP_RTI`
+linearizes once per sample: when a command jumps between idle and full thrust, that linearization
+is far off. In speed coordinates the lag is linear; only $f = k_f \Omega^2$ in the wrench is
+nonlinear, and it is smooth.
+
+**Advanced-step RTI** (`core/rotor_mpc.configure_solver`) — one difficulty remained in speed
+coordinates. Plain RTI linearizes at the previous solution, shifted, and when the optimal commands
+jump between idle and full speed from one sample to the next, the single QP mispredicts the body
+rate (Stage 4: plan 1.70 rad/s, model and plant 2.31 rad/s from the same state and command). All
+NMPC stages therefore use the advanced-step real-time iteration, level D (Nurkanović et al., CDC
+2019; Frey et al., IEEE Control Systems Letters 2024). Before the new state arrives, the
+preparation phase predicts it by simulating the last $(x_0, u_0)$ one interval and runs two full
+SQP iterations for that predicted problem. When the estimate arrives, one QP corrects from the
+predicted to the estimated state. There is still one QP between measurement and command. (At the
+first sample there is no last pair, and the preparation uses the measured initial state; if a QP
+inside the preparation fails, it falls back to a plain RTI linearization.) With it
+the Stage 4 EKF runs stay at 1.72–1.83 rad/s over 20 seeds.
+
+With full state feedback the rotor speeds are measured (ESC rpm telemetry); the loops log them
+as thrusts $f = k_f \Omega^2$ (`rotor_to_thrust_state`), and `RotorMpcSolver` hands them to the OCP
+as speeds again. The input bounds sit on the command; the speed states need none, since the lag
+keeps $\Omega$ between its start value and the command.
 
 **Rotor angular momentum** (`rotor_torque`, `J_ROTOR`) — each rotor (motor rotor and prop) is a
 wheel of spin inertia $J_R$ about the body $z$ axis. Its drag torque on the body has the sign
@@ -148,29 +188,16 @@ gyroscopic torque of an unbalanced rotor set; they vanish at hover ($H = 0$).
 Without the term, Stage 1 on the Simscape plant (which has it) falls into a yaw limit cycle of
 period $2T_s$ with the rotor pairs switching between $f_{\min}$ and $f_{\max}$.
 
-The plant uses its own $\Omega$, $\dot\Omega$. The MPC model writes both in its states and
-inputs with the plant's speed loop:
+The plant uses its own $\Omega$, $\dot\Omega$, and so do the MPC model and the MHE model, which
+have $\Omega$ as states and the command $\nu$ as input: the yaw row depends on the command
+directly. The EKF's augmented model ([Stage 4](#disturbance-model-stages-34)) has $f$ as states
+and writes both with the plant's speed loop:
 
 ```math
-\Omega_i = \sqrt{f_i / k_f},
+\Omega_i = (f_i / k_f)^{1/2},
 \qquad
-\dot\Omega_i = \frac{\sqrt{f_{\text{cmd},i} / k_f} - \Omega_i}{\tau_m},
+\dot\Omega_i = \frac{(f_{\text{cmd},i} / k_f)^{1/2} - \Omega_i}{\tau_m} .
 ```
-
-so the yaw row depends on the command directly. The EKF's augmented model
-([Stage 4](#disturbance-model-stages-34)) uses the same exact form. The MHE model uses the form
-linearized at hover,
-
-```math
-\Omega_i \approx \Omega_{\text{hover}} + k_h (f_i - f_{\text{hover}}),
-\qquad
-\dot\Omega_i \approx \frac{k_h (f_{\text{cmd},i} - f_i)}{\tau_m},
-\qquad
-k_h = \frac{1}{2\sqrt{k_f f_{\text{hover}}}} ,
-```
-
-because its detectability certificate needs the Jacobian $A$ to depend on the thrusts only
-through $\sum_i f_i$ and $\sum_i s_i f_i$ and not on the command (docs/stage4b_mhe.md).
 
 **Linearization at hover** (`get_thrust_lag_hover_linearization`) — the old input matrix now
 couples the thrust states into the body; the command reaches the body through the lag and,
@@ -185,7 +212,9 @@ b_r = \frac{J_R}{2 \tau_m I_{zz} \sqrt{k_f f_{\text{hover}}}} ,
 ```
 
 with $(A_{\text{rb}}, B_{\text{rb}})$ the 13-state hover linearization (`get_hover_linearization`)
-and $e_r$ the unit vector of the $\dot r$ row.
+and $e_r$ the unit vector of the $\dot r$ row. This is the linearization in thrust coordinates,
+which the DARE, QIH, tube and SMPC computations use; the speed coordinates of the MPC give the
+same system after $\delta f = 2 k_f \Omega_{\text{hover}}\, \delta\Omega$.
 
 | Parameter | Value |
 |---|---|
@@ -212,9 +241,9 @@ I \dot{\omega} = \tau - \omega \times (I\omega) + d_\tau .
 
 | Variant | Role of $d$ | Used by |
 |---|---|---|
-| nominal | $d = 0$ | Stages 1–2 (Stage 1: thrust-lag model) |
+| nominal | $d = 0$ | Stages 1–2 (`create_rotor_mpc_model()`) |
 | disturbance-parameterized | runtime parameter `model.p` | MPC ($p = \hat d$) and plant ($p = d_{\text{true}}$) |
-| augmented | extra states, $\dot d = 0$, $`z = [x;\, d] \in \mathbb{R}^{19}`$ | EKF and MHE |
+| augmented | extra states, $\dot d = 0$: $`z = [x;\, f;\, d] \in \mathbb{R}^{23}`$ (EKF), $`z = [x;\, \Omega;\, d]`$ (MHE, `create_rotor_mhe_model`) | EKF and MHE |
 
 ## Quaternion details
 

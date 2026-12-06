@@ -20,7 +20,7 @@ Loop (Ts = 0.05 s, MPC horizon 1 s, N = 20):
     y_k             = sensor(x_k)
     ẑ_k             = MHE(y_k, u_{k−1})   (prediction form: uses y up to k−1)
     (X_r, U_r)_k    = flatness( helix(t_k + i·Ts), d̂_k ),  i = 0..N
-                      X_r = [x_r; f_r], U_r = f_r + τ_m·ḟ_r  (motor_horizon)
+                      X_r = [x_r; f_r], U_r = k_f (Ω_r + τ_m Ω̇_r)²  (motor_horizon)
     u_k             = MPC(x̂_k, X_r, U_r, d̂_k)           (shifted warm start)
     x_{k+1}         = plant(x_k, u_k, d_true)           (5 substeps of Ts/5)
 

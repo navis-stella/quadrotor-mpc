@@ -7,7 +7,7 @@ Estimates the augmented state z = [x(13); f(4); d(6)] ∈ R^23 where:
     d = [d_fx, d_fy, d_fz, d_tx, d_ty, d_tz]     constant disturbance
 
 Prediction model: the MPC's thrust-lag model with d as extra states,
-    [ẋ; ḟ] = [f(x, f, d); (f_cmd − f)/τ_m],     ḋ = 0.
+    [ẋ; ḟ] = [f(x, f, d); 2 k_f Ω Ω̇],     ḋ = 0      (speed loop written in f).
 
 Measurement model:
     y = H @ z = [x; f]      (full state access, H = [I_17 | 0_17×6])
@@ -188,9 +188,9 @@ def get_default_ekf_tuning():
     Default Q_x, Q_d, R for the motor-dynamics EKF.
 
     Body states as in the 13-state version. Thrust states:
-        Q_f = 0.01 N²/s  — the rotor plant's lag differs from ḟ = (f_cmd − f)/τ_m
-                           for large steps; this lets the measured f correct f̂
-                           instead of pushing the mismatch into d̂
+        Q_f = 0.01 N²/s  — small process noise on the thrusts (the model lag is the
+                           plant's speed loop; tuned when it was the linear lag):
+                           lets the measured f correct f̂ instead of d̂
         R_f = 0.001 N²   — rpm telemetry, f = k_f Ω²
     """
     Q_x = np.array([

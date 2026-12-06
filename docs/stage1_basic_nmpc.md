@@ -86,12 +86,12 @@ state bounds, so the OCP stays feasible even for large setpoint changes.
 
 | Item | Setting |
 |---|---|
-| Model | 17 states $[p, v, q, \omega, f]$ (body + rotor thrusts), 4 inputs $`f_{\text{cmd}} = [f_{\text{cmd},1} \dots f_{\text{cmd},4}]`$, $`\dot f = (f_{\text{cmd}} - f)/\tau_m`$ with $\tau_m = 30$ ms (`create_thrust_lag_model`), see [README](../README.md#quadrotor-model) |
+| Model | 17 states $[p, v, q, \omega, \Omega]$ (body + rotor speeds), 4 inputs $`\nu = \omega_{\text{cmd}}`$ (speed commands), the plant's speed loop $`\dot\Omega = (\nu - \Omega)/\tau_m`$ with $\tau_m = 30$ ms and $f = k_f \Omega^2$ (`create_rotor_mpc_model`); cost, bounds and interface in thrust units $`[x;\, f]`$, $`f_{\text{cmd}} = k_f \nu^2`$ (`core/rotor_mpc.py`), see [model](quadrotor_model.md#motor-dynamics) |
 | Integrator | ERK4 (acados), 2 steps per interval because $\tau_m < T_s$ |
 | Cost | `NONLINEAR_LS`, $`y = [x;\, f;\, f_{\text{cmd}}]`$, $`W = \mathrm{blkdiag}(Q, Q_f, R_{\text{cmd}})`$, $`y_{\text{ref}} = [x_{\text{ref}};\, f_{\text{hover}};\, f_{\text{hover}}]`$ |
 | Terminal cost | $`W_e = \mathrm{blkdiag}(Q, Q_f)`$, $`y_e = [x;\, f]`$ |
-| Input bounds | $`f_{\min} \le f_{\text{cmd},i} \le f_{\max} = 3 f_{\text{hover}} \approx 7.36`$ N, with idle thrust $`f_{\min} = k_f \Omega_{\min}^2 \approx 0.074`$ N |
-| Solver | `SQP_RTI` (one QP per sample), Gauss-Newton Hessian, `PARTIAL_CONDENSING_HPIPM` |
+| Input bounds | $`\Omega_{\min} \le \nu_i \le \Omega_{\max}`$, i.e. $`f_{\min} \le f_{\text{cmd},i} \le f_{\max} = 3 f_{\text{hover}} \approx 7.36`$ N, with idle thrust $`f_{\min} = k_f \Omega_{\min}^2 \approx 0.074`$ N |
+| Solver | `SQP_RTI` with advanced-step preparation (AS-RTI level D, two SQP iterations before the state arrives, one QP after; see [model](quadrotor_model.md#motor-dynamics)), Gauss-Newton Hessian, `PARTIAL_CONDENSING_HPIPM` |
 | Horizon | $N = 20$ steps, $T = 1.0$ s, so $T_s = T/N = 0.05$ s |
 | Weights $Q$ | position $(80, 80, 120)$, velocity $(10, 10, 15)$, quaternion $(q_w, q_x, q_y, q_z) = (10, 120, 120, 80)$, body rates $(1, 1, 1)$ |
 | Weights $Q_f$, $`R_{\text{cmd}}`$ | $0.1$ per rotor thrust (the former input weight), $0.01$ per command |
@@ -146,9 +146,9 @@ plant–model mismatch is the rotor nonlinearity described above.
 
 The drone first climbs almost vertically and then flies a nearly straight line to the target.
 The vertical start comes from $v_z$ building up before the horizontal velocities (it peaks
-at $\approx 2.9$ m/s at $t \approx 0.3$ s). After that the path is straight because the
+at $\approx 3.1$ m/s at $t \approx 0.25$ s). After that the path is straight because the
 horizontal velocities stay proportional to the displacement: the peaks
-$v_x \approx 1.35$ m/s and $v_y \approx 0.72$ m/s, both at $t \approx 0.5$ s, have roughly the
+$v_x \approx 1.37$ m/s and $v_y \approx 0.67$ m/s, at $t \approx 0.4$ s and $0.45$ s, have roughly the
 $2:1$ ratio of $\Delta p_x : \Delta p_y = 1.0 : 0.5$.
 
 ### 5.2 Inputs
@@ -157,13 +157,13 @@ $2:1$ ratio of $\Delta p_x : \Delta p_y = 1.0 : 0.5$.
 
 Thin steps are the commands $f_{\text{cmd}}$, solid lines the thrust the rotors actually
 produce ($k_f \Omega^2$, logged every 10 ms). The controller uses the full actuation range:
-at $t = 0$ all four commands sit at $f_{\max} \approx 7.36$ N, but the rotors need about one
-time constant to get there, so the total thrust peaks at $\approx 27.2$ N at $t = 0.15$ s
-instead of jumping to $3mg \approx 29.4$ N. Up to $t = 0.2$ s the commands split between
-$f_{\max}$ and lower values to generate the torques that tilt the airframe. Between
-$t \approx 0.25$ s and $0.4$ s up to two commands sit at the idle bound $f_{\min}$ to brake the
-upward velocity; the rotors spin down with the lag, and the total thrust bottoms out at
-$\approx 1.1$ N at $t = 0.45$ s, after the commands have already risen again. From there thrust
+at $t = 0$ two commands sit at $f_{\max} \approx 7.36$ N and the other two lower (3.5 and
+5.6 N), which climbs and tilts the airframe at the same time. The rotors need about one time
+constant to follow, so the total thrust peaks at $\approx 28.5$ N at $t = 0.15$ s instead of
+jumping to $3mg \approx 29.4$ N. Between $t \approx 0.25$ s and $0.35$ s up to three commands sit
+at the idle bound $f_{\min}$ to brake the upward velocity; the rotors spin down with the lag
+(faster than they spin up, which the model knows), and the total thrust bottoms out at
+$\approx 0.7$ N at $t = 0.35$ s, while the commands are already rising again. From there thrust
 recovers and settles at $f_{\text{hover}} \approx 2.45$ N ($T_{\text{total}} = mg$) by
 $t \approx 2$ s. Both input bounds are active during the transient, which is exactly the regime
 where MPC differs from an unconstrained LQR.
@@ -185,17 +185,17 @@ straight to the bounds. A larger $Q_f$ would give a smoother, slower transient.
 axis, and stays there for the rest of the run with no visible offset (final error
 $\approx 10^{-6}$ m).
 
-**Attitude** swings in both directions: pitch $+25° \to -15°$, roll $-14° \to +8°$. This is
+**Attitude** swings in both directions: pitch $+23° \to -15°$, roll $-11° \to +7°$. This is
 not overshoot but the required maneuver: a quadrotor can only accelerate horizontally by
 tilting, so it tilts toward the target to accelerate and tilts the other way to decelerate.
 The large amplitudes reflect the aggressive acceleration chosen by the weights, with body
-rates up to $q \approx 5.0$ rad/s and $p \approx -2.3$ rad/s. Yaw is not commanded but shows a
-small transient ($\pm 2.5°$) caused by the yaw torque $\tau_z = c_\tau(-f_1+f_2-f_3+f_4)$ from
-unequal motor thrusts during the saturated phase; it returns to zero by $t \approx 2.5$ s.
+rates up to $q \approx 2.9$ rad/s and $p \approx -1.4$ rad/s. Yaw is not commanded but shows a
+small transient ($\pm 1.3°$) caused by the yaw torques of unequal motor thrusts, $\tau_z =
+c_\tau(-f_1+f_2-f_3+f_4)$, and of the rotors' reaction when their speeds change; it returns to zero
+by $t \approx 1.75$ s.
 
-Compared with the 13-state version (tag `stage1`), the maneuver is slightly gentler (pitch
-$+25°$ instead of $+27°$, $v_z$ peak $2.9$ instead of $3.1$ m/s) because the thrust cannot
-jump, and it settles in the same time.
+Compared with the 13-state version (tag `stage1`), the maneuver is gentler (pitch $+23°$
+instead of $+27°$) because the thrust cannot jump, and it settles in the same time.
 
 **Settling.** All 17 states settle to their references within $\approx 2\text{–}2.5$ s. This is
 longer than the prediction horizon $T = 1.0$ s: at $t = 0$ the predicted trajectory ends far

@@ -6,7 +6,8 @@ Stage 1:  Simple Terminal Cost (W_e = Q)
 3D Quadrotor NMPC simulation with motor dynamics: the controller sends
 thrust COMMANDS, the rotors follow through the ESC speed loop.
 
-    MPC model  [x (13); f (4)]     ḟ = (f_cmd − f)/τ_m          (ocp_config_basic)
+    MPC model  [x (13); Ω (4)]     same speed loop, input Ω_cmd; seen through
+                                  core.rotor_mpc as [x; f], f_cmd (ocp_config_basic)
     Plant      [x (13); Ω (4)]     Ω̇ = (√(f_cmd/k_f) − Ω)/τ_m,  f = k_f Ω²
 
 Full state feedback: the rotor speeds Ω are measured (ESC rpm telemetry)

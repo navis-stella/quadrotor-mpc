@@ -4,7 +4,7 @@
 |---|---|
 | Git tag | `stage3` (13-state model; tag `rigid-body` = all stages before the motor dynamics) |
 | Files | `stage3_offsetfree/` `ocp_config_offsetfree.py`, `ekf_aug.py`, `simulate_offsetfree.py` (+ `core/` `ss_target.py`, `quadrotor_model.py`, `plot_utils.py`) |
-| Model | motor dynamics: MPC state $[x;\, f]$ (17), input $f_{\text{cmd}}$, rotor-speed plant ([model](quadrotor_model.md)) |
+| Model | motor dynamics: MPC state $[x;\, \Omega]$ (17), input $`\omega_{\text{cmd}}`$, cost and bounds in thrust units; rotor-speed plant ([model](quadrotor_model.md)) |
 | Method | disturbance-augmented prediction model + augmented EKF + analytical steady-state target calculator |
 | Terminal cost | $W_e = P_{\text{dare}}$ ($T_s$-scaled DARE, unchanged from [Stage 2b](stage2_terminal_cost.md)) |
 | Results | `results/stage3_offsetfree/` |
@@ -58,14 +58,15 @@ A 6-dimensional constant disturbance, split by where it enters:
 I \dot\omega = \tau(u) - \omega \times (I\omega) + d_\tau, \qquad \dot d = 0,
 ```
 
-with $\dot p$ and $\dot q$ unchanged, and the thrust lag $\dot f = (f_{\text{cmd}} - f)/\tau_m$ of
-the motor model alongside. The disturbance acts on the body, not on the motors. One dynamics
+with $\dot p$ and $\dot q$ unchanged, and the plant's rotor speed loop alongside: the MPC
+carries it in rotor speeds, $`\dot\Omega = (\omega_{\text{cmd}} - \Omega)/\tau_m`$, the EKF the same loop
+written in thrusts ([model](quadrotor_model.md#motor-dynamics)). The disturbance acts on the body, not on the motors. One dynamics
 builder (`_build_f_expl`) produces every variant, so all of them share exactly the same physics:
 
 | Variant | Role of $d$ | Dimension | Used by |
 |---|---|---|---|
-| `create_thrust_lag_model()` | $d = 0$ | $n_x = 17$ | Stages 1–2 |
-| `create_thrust_lag_disturbance_model()` | runtime parameter `model.p` | $n_x = 17$, $p \in \mathbb{R}^6$ | MPC, $p = \hat d$ |
+| `create_rotor_mpc_model()` | $d = 0$ | $n_x = 17$ | Stages 1–2 |
+| `create_rotor_mpc_model(disturbance=True)` | runtime parameter `model.p` | $n_x = 17$, $p \in \mathbb{R}^6$ | MPC, $p = \hat d$ |
 | `create_rotor_plant()` | runtime parameter `model.p` | $[x;\, \Omega]$, $p \in \mathbb{R}^6$ | plant, $p = d_{\text{true}}$ |
 | `get_thrust_lag_augmented_step()` | extra states | $n_z = 23$ | EKFs of Stages 3–4 |
 
@@ -124,16 +125,17 @@ and full-state measurement, it is.
 
 | Block | Values | Rationale |
 |---|---|---|
-| $Q_x$ | $10^{-3}$ (position, quaternion), $10^{-2}$ (velocity, rates, thrusts) | model is accurate; on $f$ it covers the lag mismatch of the rotor plant |
+| $Q_x$ | $10^{-3}$ (position, quaternion), $10^{-2}$ (velocity, rates, thrusts) | model is accurate (same speed loop as the plant) |
 | $Q_d$ | $0.1$ (forces), $0.01$ (torques) | sets adaptation speed; larger → faster but noisier $\hat d$ |
 | $R$ | $10^{-3}$ (position, quaternion, thrusts), $10^{-2}$ (velocity, rates) | clean full-state measurement |
 | $P_0$ | $`0.01\, I`$ (state), $`1.0\, I`$ (disturbance) | state known, disturbance unknown |
 
-The rotor plant follows a large command step more slowly (spin-up) or faster (spin-down) than
-the model's lag ([model](quadrotor_model.md)). The thrust is measured, so $\hat f$ is corrected
-directly, but the body dynamics inside one prediction step still run on the model's thrust
-curve. During saturated maneuvers this shows up as short transients in $\hat d_\tau$
-([§5.1](#51-disturbance-estimation)).
+The EKF predicts with the plant's exact speed loop, $`\dot f = 2 k_f \Omega \dot\Omega`$ with
+$`\Omega = (f/k_f)^{1/2}`$, so a large command step spins the model's rotors up more slowly and
+down faster, as in the plant ([model](quadrotor_model.md)). An earlier version used the
+first-order lag $\dot f = (f_{\text{cmd}} - f)/\tau_m$; during the saturated take-off its thrust
+was wrong by up to $0.5$ N per rotor inside a prediction step, which showed up as transients in
+$\hat d$ ([§5.1](#51-disturbance-estimation)).
 
 ### 2.3 Steady-state target calculator
 
@@ -209,7 +211,7 @@ Per step $k$, in the order of `simulate_offsetfree.py`:
 3. **Switch** at $T_{\text{activate}}$:
    - $t \ge T_{\text{activate}}$: $(x_s, f_s) =$ `compute_ss_target`$(x_{\text{ref}}, \hat d)$, $p = \hat d$, reference $(x_s, f_s, f_s)$ → **offset-free ON**.
    - $t < T_{\text{activate}}$: $p = 0$, reference $(x_{\text{ref}}, f_{\text{hover}}, f_{\text{hover}})$ → **standard MPC** (Stage 2b baseline).
-4. **Solve** the OCP (`SQP_RTI`) with $x_0 = y$ (the measured state; $\hat x$ is not needed
+4. **Solve** the OCP (AS-RTI: preparation with $p$ and the reference already set, then the feedback QP) with $x_0 = y$ (the measured state; $\hat x$ is not needed
    under full measurement).
 5. **Apply** the command $u_k$, held for $T_s$.
 6. **EKF predict**$(u_k)$.
@@ -222,7 +224,7 @@ flowchart TD
     B --> C{t ≥ T_activate ?}
     C -- "yes: offset-free" --> D["ss_target(x_ref, d_hat) → x_s, f_s<br/>p = d_hat at all nodes<br/>yref = (x_s, f_s, f_s)"]
     C -- "no: standard MPC" --> E["p = 0<br/>yref = (x_ref, f_hover, f_hover)"]
-    D --> F["Solve OCP (SQP_RTI)<br/>x0 = y"]
+    D --> F["Solve OCP (AS-RTI)<br/>x0 = y"]
     E --> F
     F --> G[Apply u_k]
     G --> H["EKF predict(u_k)"]
@@ -239,7 +241,7 @@ flowchart TD
 | Stage cost $Q$, $Q_f$, $R$, bounds $[f_{\min}, f_{\max}]$ | identical to Stages 1–2 (imported from Stage 1) |
 | Terminal cost | $W_e = P_{\text{dare}}$, 16-state DARE with $T_s$-scaled weights |
 | Parameters | `model.p` $= d \in \mathbb{R}^6$, default $0$ |
-| Horizon, solver | $N = 20$, $T = 1$ s, $T_s = 0.05$ s, `SQP_RTI`, ERK4 (2 steps), Gauss-Newton, HPIPM |
+| Horizon, solver | $N = 20$, $T = 1$ s, $T_s = 0.05$ s, `SQP_RTI` with AS-RTI level D (as Stage 1), ERK4 (2 steps), Gauss-Newton, HPIPM |
 | EKF | RK4 prediction (2 substeps), exact discrete Jacobian, Joseph update, tuning as in [§2.2](#22-augmented-ekf) |
 | Target calculator | closed form, motor clipping to $[f_{\min}, f_{\max}]$ with warning |
 | Activation | $T_{\text{activate}} = 5$ s (two equal phases of 5 s) |
@@ -292,44 +294,33 @@ isolates the *correction mechanism*; detection delay after a disturbance onset i
 ![EKF disturbance estimation](../results/stage3_offsetfree/disturbance.png)
 
 Starting from $\hat d = 0$, the force estimates stay within $`5\%`$ of their true values from
-$1.15$ s ($\hat d_{fz}$), $1.7$ s ($\hat d_{fy}$) and $1.8$ s ($\hat d_{fx}$) on. On the way
-$\hat d_{fz}$ undershoots to $-3.2$ N and $\hat d_{fy}$ to $-0.36$ N. All of this happens well
-before $T_{\text{activate}}$, so the activation transient at $t = 5$ s is caused by the
-controller, not by the estimator. Over the last second of the run all six estimation errors
-are below $2 \cdot 10^{-6}$ (N and N·m).
+$0.40$ s ($\hat d_{fy}$), $0.60$ s ($\hat d_{fz}$) and $0.95$ s ($\hat d_{fx}$) on, without
+overshoot. All of this happens well before $T_{\text{activate}}$, so the activation transient at
+$t = 5$ s is caused by the controller, not by the estimator. Over the last second of the run all
+six estimation errors are below $10^{-7}$ (N and N·m).
 
-The torque estimates show short transients during the first second, up to $0.06$ N·m in
-$\hat d_{\tau y}$, and small bumps ($< 0.006$ N·m) at activation; no torque disturbance is
-injected. They come from the **motor-lag mismatch** ([§2.2](#22-augmented-ekf)): in the first
-$0.4$ s the commands jump between idle and full thrust, the rotor plant spins up more slowly
-than the model's lag, and the thrust inside a prediction step is wrong by up to $0.5$ N per
-rotor. A replay of the same commands through a plant equal to the EKF's model confirms it:
+No torque disturbance is injected, and the torque estimates stay below $0.006$ N·m (largest at
+$t = 0.5$ s, right after the last sample with a command at a bound) and below $0.0004$ N·m at activation.
 
-| | $\max\lvert\hat d_\tau\rvert$ [N·m] | $\min \hat d_{fz}$ [N] |
-|---|---|---|
-| rotor plant (closed loop) | $0.039,\ 0.070,\ 0.0016$ | $-3.27$ |
-| plant = EKF model | $0.0003,\ 0.0008,\ 0.00006$ | $-2.94$ |
-
-(The replay predates the [rotor torque](quadrotor_model.md#motor-dynamics) in model and plant.
-With it the closed-loop transients are $0.034,\ 0.062,\ 0.015$ N·m. The yaw transient is ten
-times larger: the EKF's yaw row now contains the motors' reaction to the command, and while the
-commands jump between idle and full thrust the plant clips them and spins up differently.)
-
-The mismatch is real (the hardware has it too) and harmless here: it lasts only while the
-commands saturate, and $\hat d$ is clean long before it is used.
+With the first-order lag in the EKF (earlier version, [§2.2](#22-augmented-ekf)) the same run
+had torque transients of $0.034,\ 0.062,\ 0.015$ N·m and $\hat d_{fz}$ undershot to $-3.2$ N:
+while the commands jumped between idle and full thrust, the lag model put the thrust inside a
+prediction step off by up to $0.5$ N per rotor, and the EKF explained the error with $d$. A
+replay through a plant equal to that EKF model had removed the transients, which identified
+the lag as the cause. The exact speed loop removes it from the closed loop as well.
 
 ### 5.2 States
 
 ![State trajectory](../results/stage3_offsetfree/states.png)
 
 **Phase 1, standard MPC ($t < 5$ s).** The step is twice the size of Stage 1, so the transient
-is more aggressive (pitch $+26° \to -29°$, roll $-15° \to +11°$, $v_z$ up to $4.4$ m/s), and the
-commands touch both bounds until $t = 0.4$ s. The loop then settles at a steady state that is
+is more aggressive (pitch $+23° \to -34°$, roll $-14° \to +14°$, $v_z$ up to $4.5$ m/s), and the
+commands touch both bounds until $t = 0.45$ s. The loop then settles at a steady state that is
 not the reference:
 
 | Position error | $\Delta p_x$ | $\Delta p_y$ | $\Delta p_z$ |
 |---|---|---|---|
-| standard MPC (mean over $t = 4\text{–}5$ s) | $+70.5$ mm | $-42.5$ mm | $-97.5$ mm |
+| standard MPC (mean over $t = 4\text{–}5$ s) | $+70.1$ mm | $-42.3$ mm | $-92.1$ mm |
 | offset-free (mean over last 1 s) | $< 0.005$ mm | $< 0.005$ mm | $< 0.005$ mm |
 
 Each offset points in the direction the disturbance pushes: downwind in $x$ and $y$, and
@@ -345,8 +336,8 @@ nominal controller resists the required extra thrust more and pays for it with p
 
 **Phase 2, offset-free ON ($t \ge 5$ s).** The attitude reference (green dashed, `eq. target`)
 jumps to $(x_s, f_s)$ and $\hat d$ enters the prediction model. Position is back within 1 cm of
-the reference at $t = 6.05$ s and within 1 mm at $6.85$ s, with small velocity bumps
-($|v| \le 0.21$ m/s, in $v_z$) and a short attitude dip (pitch to $-4.0°$) that provides the
+the reference at $t = 6.10$ s and within 1 mm at $6.85$ s, with small velocity bumps
+($|v| \le 0.20$ m/s, in $v_z$) and a short attitude dip (pitch to $-4.0°$) that provides the
 corrective acceleration. Afterwards position, velocity and rates sit on their references, and
 roll/pitch sit exactly on the equilibrium target.
 
@@ -355,12 +346,12 @@ roll/pitch sit exactly on the equilibrium target.
 ![Input trajectory](../results/stage3_offsetfree/inputs.png)
 
 Thin steps are the commands $f_{\text{cmd}}$, thick lines the rotor thrust $k_f \Omega^2$, which
-lags behind every step by the speed loop. In the first $0.4$ s the take-off saturates the motors
-(total rotor thrust up to $29.2$ N, then down to idle on single rotors to stop the climb). In
+lags behind every step by the speed loop. In the first $0.45$ s the take-off saturates the motors
+(total rotor thrust up to $29.1$ N, then down to idle on single rotors to stop the climb). In
 phase 1 total thrust settles at about $12.8$ N, already close to $T_s$: the plant needs that
 thrust to hover regardless of the reference. At activation the command total briefly rises to
-$17.5$ N, the rotors deliver $16.5$ N of it before the command drops again, and the drone climbs
-the missing $9.8$ cm. Thrust then settles at $12.77$ N with all four motors at $3.19$ N,
+$17.1$ N, the rotors deliver $16.2$ N of it before the command drops again, and the drone climbs
+the missing $9.2$ cm. Thrust then settles at $12.77$ N with all four motors at $3.19$ N,
 matching the analytical $T_s$ and $u_s$ of [§4](#4-scenario). The motors stay equal because no
 torque disturbance is present.
 
@@ -387,8 +378,8 @@ activation.
   stays 17, and the DARE terminal cost is reused.
 - **Fast states need a proper discretization in the estimator.** The thrust lag is faster than
   $T_s$; the EKF propagates its covariance with the exact Jacobian of the discrete prediction,
-  not with $I + F_c T_s$. The remaining plant–model lag mismatch is visible only as short
-  $\hat d_\tau$ transients while the motors saturate.
+  not with $I + F_c T_s$. Its model also needs the plant's exact speed loop: with the
+  first-order lag the saturated take-off showed up as transients in $\hat d$.
 - **Limitation.** This stage assumes the full state is measured, so the EKF only has to
   estimate $d$. A real drone does not measure velocity directly. Stage 4 removes that
   assumption, measures only $`y = [p;\, q;\, \omega]`$, and compares two estimators for the

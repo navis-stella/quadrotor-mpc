@@ -16,11 +16,11 @@ second run (`--nominal`) verifies the controller alone with full state feedback.
 | | |
 |---|---|
 | Git tag | `stage6` (13-state model; tag `rigid-body` = all stages before the motor dynamics) |
-| Model / plant | motor dynamics: prediction `create_thrust_lag_disturbance_model()` ($[x;\, f]$, input $f_{\text{cmd}}$, $d = \hat d$), rotor-speed plant `create_rotor_plant()` without disturbance ([model](quadrotor_model.md)) |
+| Model / plant | motor dynamics: prediction `create_rotor_mpc_model(disturbance=True)` in rotor-speed coordinates ($[x;\, \Omega]$, input $\nu = \Omega_{\text{cmd}}$, $d = \hat d$; cost and reference in thrust units), rotor-speed plant `create_rotor_plant()` without disturbance ([model](quadrotor_model.md)) |
 | Horizon | $N = 20$, $T = 1$ s, $T_s = 0.05$ s |
-| Solver | acados `SQP_RTI`, `PARTIAL_CONDENSING_HPIPM`, Gauss-Newton, ERK4 (2 steps), shifted warm start |
+| Solver | acados `SQP_RTI` with AS-RTI level D (as Stage 1), `PARTIAL_CONDENSING_HPIPM`, Gauss-Newton, ERK4 (2 steps), shifted warm start |
 | Reference | helix, $R = 2$ m, 5 m climb over 3 turns, 2 m/s, 22.85 s (`reference_generate.py`) |
-| Estimator | certified Lyapunov MHE of Stage 4b on $[x;\, f;\, d]$ (`state_est_mhe.py`); rotor thrusts not measured |
+| Estimator | certified Lyapunov MHE of Stage 4b on $[x;\, \Omega;\, d]$ (`state_est_mhe.py`); rotor speeds not measured |
 | Entry point | `./run.sh stage6_trajectory/simulate_trajectory.py [--nominal]` → `results/stage6_trajectory/` |
 
 ---
@@ -144,19 +144,24 @@ $`u_r \in [2.16,\, 3.00]`$ N against $`[f_{\min},\, f_{\max}] = [0.07,\, 7.36]`$
 part; the motor extension (steps 6 and 7) has its own open-loop check below and is also checked by the
 nominal closed loop ([§6.1](#61-verification-nominal-plant-full-state)).
 
-**6. Thrust commands (motor model).** The rotor thrusts are states of the MPC model and lag the
-command, $\dot f = (f_{\text{cmd}} - f)/\tau_m$. To make the rotors produce $f_r(t) = u_r(t)$, the
-command has to lead it:
+**6. Thrust commands (motor model).** The rotor speeds are states of the MPC model and lag the
+command, $`\dot\Omega = (\nu - \Omega)/\tau_m`$, with thrust $`f = k_f \Omega^2`$. To make the rotors
+produce $f_r(t) = u_r(t)$, the command has to lead the speed:
 
 ```math
 x_r^{\text{motor}} = \begin{bmatrix} x_r \\ f_r \end{bmatrix}, \qquad
-f_{\text{cmd},r} = f_r + \tau_m\, \dot f_r .
+\Omega_r = \sqrt{f_r / k_f}, \qquad
+\dot\Omega_r = \frac{\dot f_r}{2 k_f \Omega_r}, \qquad
+f_{\text{cmd},r} = k_f \left(\Omega_r + \tau_m \dot\Omega_r\right)^2 .
 ```
+
+The reference is kept in thrust units, as the cost ([Stage 1](stage1_basic_nmpc.md)); to first
+order the command leads the thrust by $\tau_m \dot f_r$.
 
 $\dot f_r$ needs one derivative beyond snap (through $\dot\alpha$), which the generator does not
 provide. `motor_horizon` takes it as a central difference of the analytic map with step
 $10^{-4}$ s; the truncation error is $O(10^{-8})$. With it, the reference is an exact trajectory of
-the thrust-lag model too.
+the motor model too.
 
 **7. Rotor torque (motor model).** The MPC model contains the torque of the rotors' angular
 momentum ([model](quadrotor_model.md#motor-dynamics)), $`\tau_{\text{rot}} = J_R [H q,\, -H p,\, \sum_i s_i \dot\Omega_i]`$.
@@ -302,15 +307,14 @@ by `summarize()`; "cruise" means $t \ge 8$ s, 2 s after the end of the spiral-ou
 
 - 0 of 457 OCP calls failed.
 - The position error stays below 0.05 mm (printed as 0.0 mm) over the whole run, the attitude error
-  below 0.005°, and the rotor thrust follows $f_r$ to 0.4 mN on average in cruise.
+  below 0.005°, and the rotor thrust follows $f_r$ to 0.3 mN on average in cruise.
 - The residual comes from the zero-order hold (the plant receives a piecewise-constant command
-  while $f_{\text{cmd},r}(t)$ is continuous) and from the rotor plant's lag, which differs slightly
-  from the MPC's first-order lag. The helix never asks for large thrust steps, so the mismatch stays
-  tiny.
+  while $f_{\text{cmd},r}(t)$ is continuous) and from the integrators (two RK4 steps per sample in
+  the MPC model, four in the plant); the MPC model has the plant's speed loop.
 
 With an exact, model-consistent reference and the exact state, the optimum of the OCP *is* the
 reference trajectory, and the closed loop reproduces it. This also checks the thrust-command
-extension $f_{\text{cmd},r} = f_r + \tau_m \dot f_r$ of the flatness map and the rotor-torque
+extension $f_{\text{cmd},r}$ of the flatness map (step 6) and the rotor-torque
 correction of step 7, which `MotorReference` carries along the timeline (the plant has the rotor
 torque too).
 
@@ -320,16 +324,16 @@ torque too).
 
 | Metric | Whole run | Cruise ($t \ge 8$ s) |
 |---|---|---|
-| $\lVert p - p_r \rVert$ RMS / max | 9.9 / 20.3 mm | 10.2 / 20.1 mm |
+| $\lVert p - p_r \rVert$ RMS / max | 9.9 / 20.1 mm | 10.2 / 20.1 mm |
 | attitude error RMS | | 0.61° |
-| $\lvert \hat d_f - d_f \rvert$, mean per axis | | 4–5 mN |
-| $\lvert \hat f - f \rvert$, mean (thrust not measured) | | 0.4 mN |
+| $\lvert \hat d_f - d_f \rvert$, mean per axis | | 3–5 mN |
+| $\lvert \hat f - f \rvert$, mean (thrust not measured) | | 0.3 mN |
 | max $\lvert\omega\rvert$ | 0.60 rad/s | |
 | failed OCP calls | 0 / 457 | |
 
 The numbers are within a few percent of the 13-state version (9.8 / 20.3 mm, 0.65°): the motor
 dynamics cost nothing in tracking accuracy here. The MHE estimates the unmeasured rotor thrusts to
-0.4 mN on average, far below the command noise.
+0.3 mN on average, far below the command noise.
 
 - The position error settles at about 1 cm, the order of the position-measurement noise
   ($\sigma_p = 1$ cm). It does not grow along the helix: the error comes from the state estimate,
@@ -380,16 +384,17 @@ around the feedforward, which the speed loop smooths in the rotor thrust.
 
 | | mean | p99 | max |
 |---|---|---|---|
-| MPC (motor reference + solve) | 7.3 ms | 11.3 ms | 17.3 ms |
-| MHE | 14.9 ms | 22.8 ms | 81.0 ms |
+| MPC (motor reference + solve) | 8.7 ms | 14.5 ms | 19.1 ms |
+| MHE | 13.7 ms | 20.0 ms | 75.7 ms |
 
 Estimator and MPC run one after the other in the same 50 ms sample, about 22 ms together on
 average. The motor reference evaluates the flatness map at three time offsets per node (for the
 central difference of $\dot f_r$) and integrates one new interval of the yaw-differential ODE per
-call (step 7), which roughly doubles the MPC time compared with the 13-state version (3.4 ms).
-One MHE call, at $t = 17.85$ s, took 81 ms and put that step over the budget, in two runs at the
-same sample; earlier runs (before the rotor torque) had a single MHE call at 77 and 87 ms. They
-are wall-clock times on WSL; the typical calls stay far within the budget.
+call (step 7), and the MPC runs both phases of the advanced-step RTI; together this makes the MPC
+about $2.5\times$ slower than the 13-state version (3.4 ms). One MHE call, at $t = 17.65$ s, took
+76 ms and put that step over the budget; earlier runs had a single slow MHE call (77–87 ms) at
+nearly the same time. They are wall-clock times on WSL; the typical calls stay far within the
+budget.
 
 ## 7. Observations and limitations
 

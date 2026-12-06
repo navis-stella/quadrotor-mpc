@@ -1216,11 +1216,12 @@ def plot_motor_steps(t:         np.ndarray,
     Motor dynamics: thrust step responses of the plant vs the MPC lag model (1 × 2).
 
     t      (n,)   time after the step [s]
-    cases  list of dicts {label, f_cmd, f_plant (n,), f_model (n,)}
+    cases  list of dicts {label, f_cmd, f_plant (n,), f_model (n,)[, f_lin (n,)]}
     tau    speed-loop time constant τ_m [s] (marked on both panels)
 
-    Left: thrust f(t) — plant k_f Ω² (solid) and MPC model ḟ = (f_cmd − f)/τ_m
-    (dashed), with the envelope [f_min, f_max]. Right: normalized response
+    Left: thrust f(t) — plant k_f Ω² (solid), MPC model ḟ = 2 k_f Ω Ω̇ (dashed)
+    and, if given, the hover-linearized lag ḟ = (f_cmd − f)/τ_m of the MHE
+    (dotted), with the envelope [f_min, f_max]. Right: normalized response
     (f − f₀)/(f_∞ − f₀), where 1 − e⁻¹ ≈ 0.632 at t = τ for the linear lag.
     """
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
@@ -1231,6 +1232,8 @@ def plot_motor_steps(t:         np.ndarray,
     for c, col in zip(cases, colors):
         ax.plot(t * 1e3, c['f_plant'], color=col, lw=1.6, label=f"{c['label']}: plant k_f Ω²")
         ax.plot(t * 1e3, c['f_model'], color=col, lw=1.2, ls='--', label='MPC model')
+        if 'f_lin' in c:
+            ax.plot(t * 1e3, c['f_lin'], color=col, lw=1.0, ls=':', label='linear lag (MHE)')
     for lim, name in ((f_min, 'F_MIN (idle)'), (f_max, 'F_MAX')):
         ax.axhline(lim, color='r', lw=0.9, ls=':')
         ax.text(t[-1] * 1e3, lim, f' {name}', va='bottom', ha='right', fontsize=8, color='r')
@@ -1242,7 +1245,9 @@ def plot_motor_steps(t:         np.ndarray,
 
     ax = axes[1]
     for c, col in zip(cases, colors):
-        for key, ls in (('f_plant', '-'), ('f_model', '--')):
+        for key, ls in (('f_plant', '-'), ('f_model', '--'), ('f_lin', ':')):
+            if key not in c:
+                continue
             f = c[key]
             ax.plot(t * 1e3, (f - f[0]) / (f[-1] - f[0]), color=col, ls=ls,
                     lw=1.6 if ls == '-' else 1.2)

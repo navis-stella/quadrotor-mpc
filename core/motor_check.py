@@ -10,10 +10,11 @@ uses them:
        hover linearization and b_r = J_R / (2 τ Izz √(k_f f_hover)) the rotor
        reaction in the yaw-rate row e_r (docs/quadrotor_model.md).
     3. Thrust step responses (all four motors, so the attitude stays level):
-       small step → plant and lag model agree, f reaches 63 % at t ≈ τ_m;
+       the MPC model's speed loop (ḟ = 2 k_f Ω Ω̇ written in f) matches
+       the plant for every step; small step → f reaches 63 % at t ≈ τ_m;
        full throttle / cut to idle → the plant saturates at F_MAX / F_MIN and
-       shows the nonlinear speed-loop lag (slower spin-up, faster spin-down
-       than the linear thrust lag).
+       shows the nonlinear speed-loop lag (slower spin-up, faster spin-down)
+       that the MHE's hover-linearized lag ḟ = (f_cmd − f)/τ_m misses.
 
 Run:  python -m core.motor_check     → results/motor_dynamics/step_response.png
 """
@@ -91,7 +92,8 @@ def check_linearization() -> bool:
 # 3. Step responses
 # ─────────────────────────────────────────────────────────────────
 def step_response(plant, f_cmd: float):
-    """Plant thrust k_f Ω(t) and MPC-model thrust after a step hover → f_cmd."""
+    """Plant thrust k_f Ω(t), MPC-model thrust and the hover-linearized lag (MHE)
+    after a step hover → f_cmd (both models with the command saturated as in the plant)."""
     n = int(round(T_STEP / TS_CHECK)) + 1
     t = np.arange(n) * TS_CHECK
     x = rotor_plant_hover_state()
@@ -103,8 +105,11 @@ def step_response(plant, f_cmd: float):
         plant.solve()
         x = quat_normalize(plant.get('x'))
         f_plant[k] = thrust_from_rotor(x[NX])
-    f_model = f_cmd + (f_hover - f_cmd) * np.exp(-t / TAU_MOTOR)   # exact solution of ḟ = (f_cmd − f)/τ
-    return t, f_plant, f_model
+    f_c     = np.clip(f_cmd, F_MIN, F_MAX)
+    om_c    = np.sqrt(f_c / K_F)
+    f_model = K_F * (om_c + (OMEGA_ROTOR_HOVER - om_c) * np.exp(-t / TAU_MOTOR))**2  # ḟ = 2 k_f Ω Ω̇
+    f_lin   = f_c + (f_hover - f_c) * np.exp(-t / TAU_MOTOR)          # ḟ = (f_cmd − f)/τ_m
+    return t, f_plant, f_model, f_lin
 
 
 def t63(t, f):
@@ -124,20 +129,21 @@ def check_steps() -> bool:
     print(f'  τ_m = {TAU_MOTOR*1e3:.0f} ms,  Ω ∈ [{OMEGA_ROTOR_MIN:.0f}, {OMEGA_ROTOR_MAX:.0f}] rad/s,'
           f'  f ∈ [{F_MIN:.3f}, {F_MAX:.3f}] N,  k_f = {K_F:.3e} N·s²')
     for label, f_cmd in specs:
-        t, f_p, f_m = step_response(plant, f_cmd)
+        t, f_p, f_m, f_l = step_response(plant, f_cmd)
         f_target = np.clip(f_cmd, F_MIN, F_MAX)
-        if f_cmd < F_MIN:            # the model has no clip: compare it with the saturated command
-            f_m = f_target + (f_hover - f_target) * np.exp(-t / TAU_MOTOR)
-        dev = np.abs(f_p - f_m).max() / abs(f_target - f_hover)
+        dev   = np.abs(f_p - f_m).max() / abs(f_target - f_hover)
+        dev_l = np.abs(f_p - f_l).max() / abs(f_target - f_hover)
         t63_p = t63(t, f_p)
         final_ok = abs(f_p[-1] - f_target) < 0.01 * abs(f_target - f_hover)
         print(f'  {label:<22s} f_∞ = {f_p[-1]:.3f} N (target {f_target:.3f})   '
-              f't63 plant = {t63_p*1e3:5.1f} ms   max |plant − model| = {100*dev:4.1f} % of step')
-        ok &= final_ok
+              f't63 plant = {t63_p*1e3:5.1f} ms   max |plant − model| = {100*dev:5.2f} %, '
+              f'|plant − linear lag| = {100*dev_l:4.1f} % of step')
+        ok &= final_ok and dev < 0.005
         if label.startswith('small'):
-            ok &= abs(t63_p - TAU_MOTOR) < 0.03 * TAU_MOTOR and dev < 0.03
-        cases.append({'label': label, 'f_cmd': f_cmd, 'f_plant': f_p, 'f_model': f_m})
-    print(f'  {_ok(ok)} small step matches the lag model; large steps saturate at the envelope')
+            ok &= abs(t63_p - TAU_MOTOR) < 0.03 * TAU_MOTOR and dev_l < 0.03
+        cases.append({'label': label, 'f_cmd': f_cmd, 'f_plant': f_p, 'f_model': f_m,
+                      'f_lin': f_l})
+    print(f'  {_ok(ok)} the MPC model follows the plant on every step; the linear lag only on the small one')
 
     plot_motor_steps(t, cases, TAU_MOTOR, F_MIN, F_MAX,
                      'Motor dynamics: thrust step responses from hover (all four motors)', OUT)

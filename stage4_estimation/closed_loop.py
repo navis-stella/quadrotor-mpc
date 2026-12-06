@@ -12,7 +12,9 @@ both estimators run in; the entry scripts only pick the estimator:
 
 Shared by both runs — the estimator is the only difference:
     model               motor dynamics: plant core.plant.RotorPlant ([x; Ω]),
-                        MPC/estimators on [x; f] with ḟ = (f_cmd − f)/τ_m
+                        MPC (speed coordinates, core.rotor_mpc) and EKF ([x; f],
+                        ḟ = 2 k_f Ω Ω̇) with the exact speed loop,
+                        the MHE with its hover linearization (f_cmd − f)/τ_m
                         (cosim/simulate_stage4.py: the Simscape plant instead)
     augmented state     z = [x; f; d] (23), f and d unmeasured
     measurement         sensor_simulator     (y = [p; q; ω], MOCAP_NOISE_STD, seed)
