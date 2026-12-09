@@ -33,6 +33,8 @@ arm_psi = [0 -90 180 90];            % arm direction about +z [deg], rows of mot
 assert(max(abs(motor_pos - L*[cosd(arm_psi)' sind(arm_psi)' zeros(4,1)]),[],'all') < 1e-12, ...
        'arm_psi does not match motor_pos');
 hub_dim = [0.10 0.10 0.02];          % hub box [x y z]
+hub_xs  = hub_dim(1)/sqrt(2)*[1 0; 0 1; -1 0; 0 -1];   % hub cross-section (extrusion along z):
+                                     % the hub_dim square turned 45 deg, corners on the arms
 arm_w   = 0.014;                     % arm cross-section (square); arm length = L
 prop_r  = 0.07;                      % propeller disc radius
 prop_h  = 0.004;                     % propeller disc thickness

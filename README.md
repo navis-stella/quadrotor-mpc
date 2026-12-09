@@ -147,9 +147,12 @@ quadrotor-mpc/
 │   ├── simulate_stage1.py        #   Stage 1 NMPC on the Simscape plant
 │   ├── simulate_stage4.py        #   Stage 4 EKF / MHE + offset-free NMPC on the Simscape plant
 │   ├── simulate_stage6.py        #   Stage 6 helix tracking + MHE on the Simscape plant
-│   └── simulate_stage7.py        #   Stage 7b DCBF obstacle avoidance on the Simscape plant
+│   ├── simulate_stage7.py        #   Stage 7b DCBF obstacle avoidance on the Simscape plant
+│   └── export_replay.py          #   Stage 7b run → replay data for the Stage 7b videos
 ├── simscape_plant/               # Simscape plant (MATLAB R2025a): quadrotor.slx, quad_params.m,
-│                                 #   CosimIO.m + cosim_run.m (co-simulation), compare_plant.m
+│                                 #   CosimIO.m + cosim_run.m (co-simulation), compare_plant.m,
+│                                 #   quadrotor_viz.slx + replay_stage7b.m (replay video of Stage 7b),
+│                                 #   video_stage7b.m (chase-camera video with the MPC prediction)
 ├── run.sh                        # WSL bridge launcher (Windows Git Bash → WSL2)
 ├── docs/
 │   ├── quadrotor_model.md

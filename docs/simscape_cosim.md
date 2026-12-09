@@ -15,7 +15,7 @@ handed to the closed loop is swapped.
 |-------|---------|
 | `command` | thrust saturation $`[F_{\min}, F_{\max}]`$, $`f \to \Omega_{\text{cmd}}`$ |
 | `propulsion` | battery bus → 4 × ESC (average-value model, duty $`V_{\text{ref}}/V_{\text{bus}}`$) → DC motor (R–L, back-EMF, bearing damping) → rotor (revolute joint with the propeller inertia $`J_R`$, thrust $`k_f\,\Omega^2`$ on the motor mount, drag torque $`-k_q\,\Omega\lvert\Omega\rvert`$) |
-| `airframe` | hub, arms, mounts; frame port `body` at the centre of mass |
+| `airframe` | hub (square turned 45°, corners on the arms; drawn only, the mass is a custom inertia), arms, mounts; frame port `body` at the centre of mass |
 | `disturbance` | External Force and Torque on `body`: $`d_f`$ in the World frame, $`d_\tau`$ in the body frame (constants `D_F`, `D_TAU`) |
 | `sensors` | mocap (position, quaternion) and gyro, ZOH at $`T_s`$, Gaussian noise with the σ of `MOCAP_NOISE_STD` → `y_meas`; the true state → `x_true` (17) |
 | `u_src` | Variant Source: `u_in` (open-loop input, `compare_plant.m`) or `cosim_io` (co-simulation) |
@@ -218,7 +218,73 @@ exactly $`\delta`$ (50.0 mm), or an estimator in the loop would be the harder te
 MPC time: 38.5 ms mean on Simscape (p99 85 ms) against 15.6 ms in the Python run of the
 same script.
 
-## 7. Running
+## 7. Replay of the Stage 7b run
+
+`simscape_plant/quadrotor_viz.slx` plays the logged Simscape run of §6 back in Mechanics
+Explorer. It is kinematic: nothing is simulated, every joint follows the log.
+
+* **Drone:** hub, arms and motors as in `airframe`, plus two-blade propellers. The front
+  propeller (M1, +x) is orange.
+* **Pose:** a Bushing Joint driven by the logged position and attitude every 50 ms,
+  with the attitude as $`R = R_x(a)\,R_y(b)\,R_z(c)`$.
+* **Propellers:** each revolute joint turns by the integral of the logged rotor speed,
+  slowed down 50× (`VIZ_PROP_SCALE`). At about 120 rev/s a real rotor would alias on
+  video and look frozen or turn backwards; at 1/50 the hover speed shows as 2.4 rev/s,
+  and speed differences between the rotors stay visible.
+* **Reference and scene:** the helix as a Spline, a green marker at the reference
+  point $`p_r(t)`$ handed to the MPC, a ground plate and the three pillars. The pillars
+  exist only in the replay and the controller; the plant has none.
+
+All motion inputs pass a second-order filter with $`\tau = 5`$ ms, so the whole scene
+runs 10 ms behind the log. Checked against the log with a Transform Sensor: position
+within 2.3 cm and attitude within 1.0°, both equal to that 10 ms lag.
+
+```bash
+./run.sh cosim/export_replay.py          # sim_data.npz → results/cosim/stage7b/replay.mat
+```
+
+```matlab
+replay_stage7b                    % in simscape_plant/: replay in Mechanics Explorer
+replay_stage7b('stage7b.mp4')     % ... and write an MP4 (MATLAB desktop)
+```
+
+The MP4 is written in the background while Mechanics Explorer plays the replay; it is
+complete once the playback has reached the end (about 2 min). The video uses the current
+Explorer view; R2025a has no camera block, so set the view before exporting.
+
+### Chase-camera video
+
+Mechanics Explorer has no camera that follows a body, so `simscape_plant/video_stage7b.m`
+draws the same log with MATLAB graphics and a camera 1.35 m behind and 0.55 m above the
+quadrotor. The camera looks along the direction of the reference velocity, low-pass
+filtered with a 0.6 s time constant so it swings smoothly through the turns. The drone
+uses the same geometry from `quad_params.m`, and the propellers again turn 50× slower.
+
+* **Thin blue line:** the reference helix. It runs through every pillar: the centres lie
+  0.15 m off the reference circle, which is less than the pillar radius of 0.2 m.
+* **Green dots:** the positions the MPC predicts at the current solve (N = 20, 1 s
+  ahead). They bend around the pillar before the drone leaves the reference.
+* **Orange line:** the path flown on the Simscape plant so far.
+* **Red pillars, dashed ring:** the constraint circle $`\rho + r_d + \delta`$ around each
+  pillar, drawn at the drone's height.
+* **Info panel:** the gap from the drone ball ($`r_d`$ = 0.25 m) to the nearest pillar
+  surface, now and as its minimum over the prediction ("gap in plan", constrained to
+  at least $`\delta`$ = 0.05 m). "avoid: YES" while the predicted gap is below 0.25 m.
+
+The MPC solve time is not shown: in the co-simulation MATLAB shares the CPU, so the
+solves take about 4× longer than in the Python loop (mean 69 vs 16 ms), which says nothing
+about the controller.
+
+`cosim/simulate_stage7.py` saves the predictions (`P_pred`) in `sim_data.npz`.
+
+```matlab
+video_stage7b                                  % → results/cosim/stage7b/stage7b_chase.mp4
+video_stage7b('preview.mp4', struct('t', [6 11 17]))   % only these frames
+```
+
+It runs in `matlab -batch` with an invisible figure; 685 frames take about 6 min.
+
+## 8. Running
 
 ```bash
 QUAD_PLOTS=none ./run.sh cosim/simulate_stage1.py          # → results/cosim/stage1/

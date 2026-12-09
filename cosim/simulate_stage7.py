@@ -85,6 +85,6 @@ if __name__ == '__main__':
     cl.make_figures(r_sim, RESULTS_DIR, title)
 
     compare(r_py, r_sim, gamma)
-    keys = ('X', 'X_r', 'U', 'U_r', 'F_act', 'status', 'T_mpc', 'slack')
+    keys = ('X', 'X_r', 'U', 'U_r', 'F_act', 'status', 'T_mpc', 'slack', 'P_pred')
     np.savez(os.path.join(RESULTS_DIR, 'sim_data.npz'),
              **{f'py_{k}': r_py[k] for k in keys}, **{f'sim_{k}': r_sim[k] for k in keys})
